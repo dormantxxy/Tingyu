@@ -495,7 +495,7 @@ class UiAuditScreenshotTest {
         render(decor, "audit-18-mine-qr-expired.png")
         XmlyColors.dark = false
 
-        // 设置页滚到底：帮助与反馈入口不能被浮层盖住（表单已合并到反馈页）
+        // 设置页滚到底：帮助与反馈入口 + 诊断日志开关（默认关）不能被浮层盖住
         activity.setContent {
             XmlyTheme(dark = false) {
                 Box(Modifier.fillMaxSize().background(XmlyColors.Bg)) {
@@ -512,6 +512,8 @@ class UiAuditScreenshotTest {
                         versionName = "0.4.0",
                         onCheckUpdate = {},
                         onOpenFeedback = {},
+                        diagnosticsLogEnabled = false,
+                        onDiagnosticsLogEnabled = {},
                         bottomInset = 220.dp,
                         onBack = {},
                     )
@@ -522,13 +524,16 @@ class UiAuditScreenshotTest {
         repeat(4) { swipeUp(decor) }
         render(decor, "audit-19-settings-light-bottom.png")
 
-        // 反馈页（合并页）：提交表单在上、我的反馈四态在下，滚到底看进度段/状态药丸
+        // 反馈页（合并页，诊断日志记录中）：表单在上、我的反馈四态在下
         activity.setContent {
             XmlyTheme(dark = false) {
                 Box(Modifier.fillMaxSize().background(XmlyColors.Bg)) {
                     FeedbackScreen(
                         feedbackDraft = "",
                         onSaveFeedback = {},
+                        diagnosticsLogEnabled = true,
+                        onDiagnosticsLogEnabled = {},
+                        diagnosticsLogLines = 12,
                         initialMyFeedback = listOf(
                             com.lin.xmly.feedback.MyFeedback(9, "播放页点下一集没反应，重启后才好", "processing", 1798264800, 1798264900),
                             com.lin.xmly.feedback.MyFeedback(8, "首页封面加载不出来", "pending", 1798264700, 1798264700),
@@ -546,13 +551,15 @@ class UiAuditScreenshotTest {
         repeat(4) { swipeUp(decor) }
         render(decor, "audit-19c-feedback-my-feedback.png")
 
-        // 反馈页我的反馈空状态
+        // 反馈页我的反馈空状态（诊断日志默认关态一并看）
         activity.setContent {
             XmlyTheme(dark = false) {
                 Box(Modifier.fillMaxSize().background(XmlyColors.Bg)) {
                     FeedbackScreen(
                         feedbackDraft = "",
                         onSaveFeedback = {},
+                        diagnosticsLogEnabled = false,
+                        onDiagnosticsLogEnabled = {},
                         initialMyFeedback = emptyList(),
                         bottomInset = 220.dp,
                         onBack = {},

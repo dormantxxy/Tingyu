@@ -16,10 +16,12 @@ import java.util.Locale
 import java.util.TimeZone
 
 /**
- * 反馈诊断日志（2026-12-26 lin 要求自动附带最近错误日志）：
- * 本机环形记录页面轨迹 + 关键错误 + 崩溃，落 filesDir 持久化，
- * 提交反馈时自动带最近若干行。只记页面名/错误类型/脱敏消息，
- * 不记 Cookie、账号、播放地址、搜索词等隐私内容。
+ * 反馈诊断日志（2026-12-26 lin 要求加开关、默认关）：
+ * 平时不记录、不生成日志文件；用户遇到 Bug 时在设置/反馈页打开开关，
+ * 再复现一次，页面轨迹 + 关键错误 + 崩溃环形记录落 filesDir，
+ * 提交反馈时自动带最近若干行，方便上传对应日志。
+ * 只记页面名/错误类型/脱敏消息，不记 Cookie、账号、播放地址、搜索词。
+ * 开关状态持久化在 SettingsStore.diagnosticsLogEnabled。
  */
 object DiagnosticsLog {
     private const val MAX_LINES = 200
@@ -28,11 +30,18 @@ object DiagnosticsLog {
     private val lock = Any()
     @Volatile private var crashHandlerInstalled = false
 
-    fun init(context: Context) {
+    /** 日志开关当前状态（默认关）。关时 record/recent 全部无-op。 */
+    @Volatile var enabled: Boolean = false
+        private set
+
+    fun init(context: Context, enabled: Boolean = false) {
         synchronized(lock) {
-            if (logFile == null) {
-                logFile = File(context.filesDir, "diagnostics.log")
-            }
+            logFile = File(context.filesDir, "diagnostics.log")
+            this.enabled = enabled
+            // 开关关着：清掉旧版本自动生成的残留日志，不留、不传。
+            // 开关开着（上次开后崩溃/杀进程）：保留上次记录，冷启动续记，
+            // 用户重开 App 提交反馈还能带上崩溃日志。
+            if (!enabled) runCatching { logFile?.delete() }
         }
         if (!crashHandlerInstalled) {
             crashHandlerInstalled = true
@@ -49,11 +58,30 @@ object DiagnosticsLog {
         }
     }
 
+    /**
+     * 切换日志开关。开：清掉旧日志只留本次复现，并记一行开启标记；
+     * 关：立即停记并删掉日志文件。重复设同一状态不重复清。
+     */
+    fun setEnabled(value: Boolean) {
+        synchronized(lock) {
+            if (enabled == value) return
+            enabled = value
+            runCatching { logFile?.delete() }
+        }
+        if (value) {
+            record("日志", "诊断日志已开启，复现问题后提交反馈即可附带本次日志")
+        }
+    }
+
     fun record(tag: String, message: String) {
+        // 开关关着直接返回：不格式化、不写文件，平时零日志生成。
+        if (!enabled) return
         val file = logFile ?: return
         val time = SimpleDateFormat("MM-dd HH:mm:ss", Locale.CHINA).format(Date())
         val line = "$time [$tag] ${sanitize(message).take(MAX_LINE_CHARS)}"
         synchronized(lock) {
+            // 锁内复查：与 setEnabled(false) 并发时别在删除后又写回一行。
+            if (!enabled) return
             runCatching {
                 file.appendText(line + "\n")
                 // 环形截断：超过上限只留最近 MAX_LINES 行
@@ -71,12 +99,25 @@ object DiagnosticsLog {
     fun recordError(tag: String, error: Throwable) =
         record(tag, "${error.javaClass.simpleName}: ${error.message ?: ""}")
 
-    /** 最近日志文本（提交反馈自动附带），无记录返回空串。 */
+    /** 最近日志文本（提交反馈自动附带）；开关关着或无记录返回空串，绝不上传。 */
     fun recent(maxLines: Int = 80): String {
+        if (!enabled) return ""
         val file = logFile ?: return ""
         return synchronized(lock) {
+            if (!enabled) return ""
             runCatching { file.readLines().takeLast(maxLines).joinToString("\n") }
                 .getOrDefault("")
+        }
+    }
+
+    /** 已记录行数（反馈页显示记录状态）；开关关着为 0。 */
+    fun lineCount(): Int {
+        if (!enabled) return 0
+        val file = logFile ?: return 0
+        return synchronized(lock) {
+            if (!enabled) 0
+            else runCatching { file.readLines().count { it.isNotBlank() } }
+                .getOrDefault(0)
         }
     }
 

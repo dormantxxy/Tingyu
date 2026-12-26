@@ -9,7 +9,7 @@ import android.content.Context
 enum class AudioQuality { HIGH, STANDARD, DATA_SAVER }
 
 /**
- * 基础设置本机持久化（音质、Bug 反馈草稿与匿名安装 ID）。
+ * 基础设置本机持久化（音质、诊断日志开关、Bug 反馈草稿与匿名安装 ID）。
  * 外观模式在 ThemeStore，离线缓存文件在 DownloadStore。
  */
 class SettingsStore(context: Context) {
@@ -22,6 +22,14 @@ class SettingsStore(context: Context) {
             )
         }.getOrDefault(AudioQuality.HIGH)
         set(value) = prefs.edit().putString(KEY_QUALITY, value.name).apply()
+
+    /**
+     * 诊断日志开关：默认关，平时不生成日志；遇到 Bug 时用户打开、
+     * 复现一次，提交反馈自动附带本次日志（DiagnosticsLog）。
+     */
+    var diagnosticsLogEnabled: Boolean
+        get() = prefs.getBoolean(KEY_DIAGNOSTICS_LOG, false)
+        set(value) = prefs.edit().putBoolean(KEY_DIAGNOSTICS_LOG, value).apply()
 
     /** Bug 反馈草稿：输入即存本机，提交成功后清空，失败保留重试。 */
     val feedbackDraft: String get() = prefs.getString(KEY_FEEDBACK, "").orEmpty()
@@ -49,6 +57,7 @@ class SettingsStore(context: Context) {
 
     private companion object {
         const val KEY_QUALITY = "audio_quality"
+        const val KEY_DIAGNOSTICS_LOG = "diagnostics_log_enabled"
         const val KEY_FEEDBACK = "feedback_draft"
         const val KEY_FEEDBACK_AT = "feedback_saved_at"
         const val KEY_FEEDBACK_INSTALL = "feedback_install_id"

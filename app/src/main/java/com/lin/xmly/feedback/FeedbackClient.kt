@@ -7,12 +7,16 @@ import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
 
-/** 设置页反馈输入：正文 + 复现步骤 + 可选截图 + 是否附带诊断。 */
+/**
+ * 反馈页输入：正文 + 复现步骤 + 可选截图 + 是否附带诊断日志。
+ * includeDiagnostics 跟随诊断日志开关（默认关）：关时不附日志与
+ * 系统诊断信息，只带正文/步骤/截图/版本/机型/页面。
+ */
 data class FeedbackInput(
     val content: String,
     val steps: String = "",
     val screenshotBase64: String? = null,
-    val includeDiagnostics: Boolean = true,
+    val includeDiagnostics: Boolean = false,
 )
 
 /** 我的反馈一条：服务器按 install_id 返回的本人反馈进度。 */
@@ -26,10 +30,11 @@ data class MyFeedback(
 )
 
 /**
- * Bug 反馈提交（2026-12-26 lin 要求接服务器并自动附带诊断）：
+ * Bug 反馈提交（2026-12-26 lin 要求接服务器；同日改诊断日志开关默认关）：
  * POST http://47.96.86.180/api/v1/tingyu/feedback（与在线更新同一台服务器，
- * 明文只对该 IP 放行）。自动附带版本、机型、系统、所在页面、网络状态
- * 与最近错误日志，用户可关；截图由用户主动选图附带。
+ * 明文只对该 IP 放行）。版本、机型、系统、所在页面随反馈附带；
+ * 网络状态等系统诊断与最近错误日志只在用户打开诊断日志开关、
+ * 复现问题后才附带，平时不记录不上传；截图由用户主动选图附带。
  * 不发送喜马拉雅账号、Cookie、收听历史或搜索词。
  * 服务器存 SQLite，lin 在管理后台中控台查看/删除。
  */

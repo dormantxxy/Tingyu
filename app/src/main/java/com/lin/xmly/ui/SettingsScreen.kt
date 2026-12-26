@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -83,6 +84,8 @@ fun SettingsScreen(
     onOpenAbout: (() -> Unit)? = null,
     onOpenDonate: (() -> Unit)? = null,
     onOpenFeedback: (() -> Unit)? = null,
+    diagnosticsLogEnabled: Boolean = false,
+    onDiagnosticsLogEnabled: ((Boolean) -> Unit)? = null,
     bottomInset: androidx.compose.ui.unit.Dp = 190.dp,
     onBack: () -> Unit,
 ) {
@@ -247,15 +250,21 @@ fun SettingsScreen(
         }
         Spacer(Modifier.height(28.dp))
 
-        // 帮助与反馈：提交表单 + 我的反馈进度合并在独立反馈页，设置页只留入口
+        // 帮助与反馈：提交表单 + 我的反馈进度合并在独立反馈页，设置页只留入口；
+        // 诊断日志开关同卡：默认关不记录，遇 Bug 打开复现、反馈自动附带。
         SettingsSection("帮助与反馈", "提交问题 · 看处理进度")
         Spacer(Modifier.height(12.dp))
         SettingsCard {
             SettingsRow(
                 title = "Bug 反馈",
-                subtitle = "提交问题、附截图与诊断日志，查看我的反馈处理进度",
+                subtitle = "提交问题、附截图，查看我的反馈处理进度",
                 action = if (onOpenFeedback != null) "打开" else null,
             ) { onOpenFeedback?.invoke() }
+            SettingsDivider()
+            DiagnosticsLogRow(
+                enabled = diagnosticsLogEnabled,
+                onEnabledChange = onDiagnosticsLogEnabled,
+            )
         }
         // 给浮动迷你播放器 + 底栏留白，避免最后一张卡被盖住
         Spacer(Modifier.height(bottomInset))
@@ -274,6 +283,9 @@ fun FeedbackScreen(
     onSubmitFeedback: (suspend (FeedbackInput) -> Long)? = null,
     onLoadMyFeedback: (suspend () -> List<MyFeedback>)? = null,
     initialMyFeedback: List<MyFeedback>? = null,
+    diagnosticsLogEnabled: Boolean = false,
+    onDiagnosticsLogEnabled: ((Boolean) -> Unit)? = null,
+    diagnosticsLogLines: Int = 0,
     bottomInset: androidx.compose.ui.unit.Dp = 190.dp,
     onBack: () -> Unit,
 ) {
@@ -283,7 +295,6 @@ fun FeedbackScreen(
     var feedbackNote by remember { mutableStateOf<String?>(null) }
     var feedbackSending by remember { mutableStateOf(false) }
     var feedbackSteps by remember { mutableStateOf("") }
-    var includeDiagnostics by remember { mutableStateOf(true) }
     var screenshotBase64 by remember { mutableStateOf<String?>(null) }
     var screenshotBitmap by remember { mutableStateOf<android.graphics.Bitmap?>(null) }
     // 我的反馈：null=加载中（有 loader 时），空列表=暂无，error 非空=失败可重试
@@ -415,6 +426,42 @@ fun FeedbackScreen(
                     )
                 }
                 Spacer(Modifier.height(12.dp))
+                // 诊断日志开关（默认关）：关时不记录不上传；遇 Bug 打开后
+                // 去复现一次，回来发送即自动附带本次日志。
+                Row(
+                    Modifier.fillMaxWidth()
+                        .clip(RoundedCornerShape(XmlyRadius.NestedInput))
+                        .background(XmlyColors.Bg)
+                        .border(0.5.dp, XmlyColors.CardBorder,
+                            RoundedCornerShape(XmlyRadius.NestedInput))
+                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            if (diagnosticsLogEnabled) "诊断日志记录中" else "诊断日志",
+                            style = XmlyType.BodyRegular,
+                            fontWeight = FontWeight.Medium,
+                            color = XmlyColors.TextPrimary,
+                        )
+                        Spacer(Modifier.height(2.dp))
+                        Text(
+                            if (diagnosticsLogEnabled)
+                                "已记录 $diagnosticsLogLines 行，发送反馈时自动附带；" +
+                                    "还没复现的话先去复现一次再回来发"
+                            else "默认关闭，不会记录。遇到问题先打开开关，" +
+                                "再复现一次，日志会随反馈一起上传",
+                            style = XmlyType.Meta, color = XmlyColors.TextSecondary,
+                            lineHeight = 18.sp,
+                        )
+                    }
+                    Spacer(Modifier.width(12.dp))
+                    DiagnosticsLogSwitch(
+                        enabled = diagnosticsLogEnabled,
+                        onEnabledChange = onDiagnosticsLogEnabled,
+                    )
+                }
+                Spacer(Modifier.height(12.dp))
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Box(
                         Modifier.clip(CircleShape).background(XmlyColors.ChipBg)
@@ -447,20 +494,6 @@ fun FeedbackScreen(
                                 color = XmlyColors.TextSecondary)
                         }
                     }
-                    Spacer(Modifier.weight(1f))
-                    Box(
-                        Modifier.clip(CircleShape)
-                            .background(if (includeDiagnostics) XmlyColors.AccentSoft else XmlyColors.ChipBg)
-                            .pressClickable(scale = 0.95f) {
-                                includeDiagnostics = !includeDiagnostics
-                            }
-                            .padding(horizontal = 14.dp, vertical = 9.dp)
-                    ) {
-                        Text(if (includeDiagnostics) "诊断日志：开" else "诊断日志：关",
-                            style = XmlyType.Caption, fontWeight = FontWeight.SemiBold,
-                            color = if (includeDiagnostics) XmlyColors.AccentDeep
-                                else XmlyColors.TextSecondary)
-                    }
                 }
                 Spacer(Modifier.height(14.dp))
                 Row(verticalAlignment = Alignment.CenterVertically) {
@@ -492,7 +525,8 @@ fun FeedbackScreen(
                                                         content = text,
                                                         steps = feedbackSteps.trim(),
                                                         screenshotBase64 = screenshotBase64,
-                                                        includeDiagnostics = includeDiagnostics,
+                                                        // 只在日志开关开着时附带本次日志
+                                                        includeDiagnostics = diagnosticsLogEnabled,
                                                     )
                                                 )
                                                 feedback = ""
@@ -519,7 +553,9 @@ fun FeedbackScreen(
                             style = XmlyType.BodyRegular, fontWeight = FontWeight.SemiBold)
                     }
                     Spacer(Modifier.width(12.dp))
-                    Text(feedbackNote ?: "自动附带版本/机型/系统/页面/网络/最近错误日志，不发送账号信息",
+                    Text(feedbackNote ?: if (diagnosticsLogEnabled)
+                        "将附带版本/机型/系统/页面/网络与本次诊断日志，不发送账号信息"
+                    else "附带版本/机型/系统/页面，不发送账号信息；日志开关关着，不附带日志",
                         style = XmlyType.Meta, color = XmlyColors.TextTertiary,
                         modifier = Modifier.weight(1f), lineHeight = 18.sp)
                 }
@@ -664,6 +700,72 @@ private fun SettingsRow(
     }
 }
 
+
+/**
+ * 诊断日志开关行（设置页帮助与反馈卡）：整行可点切换。
+ * 默认关、平时不生成日志；遇 Bug 打开复现，提交反馈自动附带。
+ */
+@Composable
+private fun DiagnosticsLogRow(
+    enabled: Boolean,
+    onEnabledChange: ((Boolean) -> Unit)?,
+) {
+    Row(
+        Modifier.fillMaxWidth()
+            .then(
+                if (onEnabledChange != null)
+                    Modifier.pressClickable(scale = 0.99f) { onEnabledChange(!enabled) }
+                else Modifier
+            )
+            .padding(horizontal = 16.dp, vertical = 14.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(Modifier.weight(1f)) {
+            Text("诊断日志", style = XmlyType.BodyRegular,
+                fontWeight = FontWeight.Medium, color = XmlyColors.TextPrimary)
+            Spacer(Modifier.height(2.dp))
+            Text(
+                if (enabled) "记录中：复现问题后到 Bug 反馈提交，会自动附带本次日志"
+                else "默认关闭，不记录日志；遇到问题时打开，再复现一次",
+                style = XmlyType.Meta, color = XmlyColors.TextSecondary,
+                lineHeight = 18.sp,
+            )
+        }
+        Spacer(Modifier.width(12.dp))
+        DiagnosticsLogSwitch(enabled = enabled, onEnabledChange = onEnabledChange)
+    }
+}
+
+/** 胶囊开关：开橙色轨道、关灰色，滑块弹簧滑动（同界面药丸风格）。 */
+@Composable
+private fun DiagnosticsLogSwitch(
+    enabled: Boolean,
+    onEnabledChange: ((Boolean) -> Unit)?,
+) {
+    val knobOffset by androidx.compose.animation.core.animateDpAsState(
+        targetValue = if (enabled) 22.dp else 0.dp,
+        animationSpec = XmlyMotion.tab(),
+        label = "diagnosticsLogSwitch",
+    )
+    Box(
+        Modifier.size(width = 52.dp, height = 30.dp)
+            .clip(CircleShape)
+            .background(if (enabled) XmlyColors.Accent else XmlyColors.ChipBg)
+            .then(
+                if (onEnabledChange != null)
+                    Modifier.pressClickable(scale = 0.94f) { onEnabledChange(!enabled) }
+                else Modifier
+            )
+            .padding(3.dp),
+        contentAlignment = Alignment.CenterStart,
+    ) {
+        Box(
+            Modifier.offset(x = knobOffset).size(24.dp)
+                .shadow(3.dp, CircleShape, clip = false)
+                .clip(CircleShape).background(Color.White)
+        )
+    }
+}
 
 @Composable
 private fun MyFeedbackRow(item: MyFeedback) {

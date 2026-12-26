@@ -610,3 +610,31 @@ JAVA_HOME=~/workspace/android-tools/jdk21 \
   下载 http://47.96.86.180/api/v1/tingyu/download/tingyu-16.apk。
 - 真机待验：冷启动后中控台/反馈空间使用人数、后台听书耗电、
   未登录二维码轮询、更新弹窗下载安装。
+
+## 诊断日志开关 + v0.6.6（2026-12-26 lin 要求，打包发版）
+- lin：平时没遇到 Bug 不要自动生成日志，遇到 Bug 再打开日志开关，
+  方便上传对应日志。旧版日志一直自动记录、反馈页开关只控制提交
+  时带不带；改为持久化记录开关、默认关（SettingsStore.
+  diagnosticsLogEnabled，DiagnosticsLog.enabled 中央门控页面轨迹/
+  网络/播放错误/崩溃全部记录入口）。
+- 关：record 直接返回不写文件，recent 返回空不上传，提交反馈不附
+  日志与系统诊断（只带正文/步骤/截图/版本/机型/页面）；关状态冷
+  启动清掉旧版本自动生成的残留日志。开：清旧只留本次复现并记开启
+  标记，复现后提交反馈自动附带；开状态崩溃/杀进程后冷启动保留上
+  次日志可提交；关掉立即停记并删文件。
+- 界面：设置页「帮助与反馈」卡加诊断日志开关行（整行可点），反馈
+  页表单内同开关状态卡（记录中显示已记录行数），两处共用同一状态；
+  旧反馈页「诊断日志开/关」提交药丸已去掉。
+- 自查：compileReleaseKotlin 通过，全量单测 55 个全过（新增
+  DiagnosticsLogTest 5 个：默认关不生成、开后记录关后清除、旧日志
+  清理、开状态冷启动保留、开关持久化）；Robolectric 渲染 audit-19
+  设置页开关关态 / audit-19b 反馈页记录中 / audit-19d 反馈页关态，
+  人工看图无溢出重叠。备份
+  ~/workspace/ximalaya-diagnostics-switch-backup-20261226/。
+- 0.6.6 / versionCode 17 assembleRelease 成功（3,784,905 字节，
+  sha256 6dbeb3514be0…），aapt 核对包名/版本，已推服务器在线更新
+  清单（force=false，清单回读 + 下载 200/Content-Length 验证），
+  本地包 ~/workspace/tingyu-0.6.6-release.apk，下载
+  http://47.96.86.180/api/v1/tingyu/download/tingyu-17.apk。
+- 真机待验：更新弹窗下载安装、开关开后复现提交反馈日志是否附带、
+  关状态提交不带日志、开关手感。

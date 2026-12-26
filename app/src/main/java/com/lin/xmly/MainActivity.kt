@@ -136,8 +136,10 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        // 反馈诊断日志：页面轨迹/错误/崩溃环形记录，提交反馈自动附带
-        DiagnosticsLog.init(this)
+        val settingsStore = SettingsStore(this)
+        // 诊断日志开关默认关：关时不记录、不生成日志文件（旧残留清掉）；
+        // 用户遇 Bug 打开后复现，提交反馈自动附带本次日志。
+        DiagnosticsLog.init(this, settingsStore.diagnosticsLogEnabled)
         DiagnosticsLog.record("启动", "App 冷启动")
         // 媒体通知/超级岛需要通知权限（Android 13+ 运行时申请）；
         // 不申请的话后台播放没有通知卡，岛上也不会出现。
@@ -149,7 +151,6 @@ class MainActivity : ComponentActivity() {
         val cookieStore = CookieStore(this)
         val historyStore = HistoryStore(this)
         val themeStore = ThemeStore(this)
-        val settingsStore = SettingsStore(this)
         val searchHistoryStore = SearchHistoryStore(this)
         val playlistStore = PlaylistStore(this)
         val downloadStore = DownloadStore(this, qualityProvider = { settingsStore.quality })
@@ -448,6 +449,16 @@ internal fun AppRoot(
 
     var audioQuality by remember {
         mutableStateOf(settingsStore?.quality ?: com.lin.xmly.data.AudioQuality.HIGH)
+    }
+    // 诊断日志开关（默认关）：设置页与反馈页共用同一状态，切换即持久化
+    // 并同步 DiagnosticsLog（开=清旧开始记录，关=停记并删日志）。
+    var diagnosticsLogEnabled by remember {
+        mutableStateOf(settingsStore?.diagnosticsLogEnabled ?: DiagnosticsLog.enabled)
+    }
+    fun setDiagnosticsLogEnabled(value: Boolean) {
+        diagnosticsLogEnabled = value
+        settingsStore?.diagnosticsLogEnabled = value
+        DiagnosticsLog.setEnabled(value)
     }
     var comments by remember { mutableStateOf<List<com.lin.xmly.api.CommentItem>>(emptyList()) }
     var commentsTotal by remember { mutableIntStateOf(0) }
@@ -1429,6 +1440,8 @@ internal fun AppRoot(
                     onOpenAbout = { navigate(Route.About, RouteMotion.Push) },
                     onOpenDonate = { navigate(Route.Donate, RouteMotion.Push) },
                     onOpenFeedback = { navigate(Route.Feedback(Route.Settings), RouteMotion.Push) },
+                    diagnosticsLogEnabled = diagnosticsLogEnabled,
+                    onDiagnosticsLogEnabled = ::setDiagnosticsLogEnabled,
                     bottomInset = bottomOverlayHeight,
                     onBack = { navigate(Route.Mine, RouteMotion.Pop) },
                 )
@@ -1457,7 +1470,9 @@ internal fun AppRoot(
                             androidSdk = android.os.Build.VERSION.SDK_INT,
                             installId = settingsStore?.feedbackInstallId.orEmpty(),
                             page = feedbackPage,
-                            diagnostics = collectDiagnostics(appContext),
+                            // 日志开关关着不收集系统诊断、不附日志
+                            diagnostics = if (diagnosticsLogEnabled)
+                                collectDiagnostics(appContext) else null,
                             log = DiagnosticsLog.recent(),
                         )
                     },
@@ -1465,6 +1480,9 @@ internal fun AppRoot(
                         FeedbackClient.fetchMine(
                             settingsStore?.feedbackInstallId.orEmpty())
                     },
+                    diagnosticsLogEnabled = diagnosticsLogEnabled,
+                    onDiagnosticsLogEnabled = ::setDiagnosticsLogEnabled,
+                    diagnosticsLogLines = DiagnosticsLog.lineCount(),
                     bottomInset = bottomOverlayHeight,
                     onBack = { navigate(r.returnTo, RouteMotion.Pop) },
                 )
