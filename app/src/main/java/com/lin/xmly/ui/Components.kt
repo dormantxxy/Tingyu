@@ -1,0 +1,691 @@
+package com.lin.xmly.ui
+
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.drag
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
+import com.lin.xmly.api.Album
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import top.yukonga.miuix.kmp.basic.Icon
+import top.yukonga.miuix.kmp.basic.Text
+import top.yukonga.miuix.kmp.blur.BlendColorEntry
+import top.yukonga.miuix.kmp.blur.BlurDefaults
+import top.yukonga.miuix.kmp.blur.LayerBackdrop
+import top.yukonga.miuix.kmp.blur.blendColors
+import top.yukonga.miuix.kmp.blur.blur
+import top.yukonga.miuix.kmp.blur.drawBackdrop
+import top.yukonga.miuix.kmp.blur.highlight.Highlight
+import top.yukonga.miuix.kmp.icon.MiuixIcons
+import top.yukonga.miuix.kmp.icon.extended.ChevronForward
+import top.yukonga.miuix.kmp.icon.extended.Music
+import java.net.HttpURLConnection
+import java.net.URL
+
+/**
+ * 渲染测试降级开关：Robolectric 的 RuntimeShader 编译 miuix-blur
+ * 着色器会失败，真机正常。测试时置 true 走半透明降级玻璃，
+ * 布局/文字/底栏亮度照常可查；生产默认 false 用真 backdrop。
+ */
+internal var forceGlassFallback = false
+
+/** 按压回弹：HyperOS 式轻缩放（0.97）+ 弹簧，不用系统水波纹。 */
+@Composable
+fun Modifier.pressClickable(scale: Float = 0.97f, onClick: () -> Unit): Modifier {
+    val interaction = remember { MutableInteractionSource() }
+    val pressed by interaction.collectIsPressedAsState()
+    val s by animateFloatAsState(
+        targetValue = if (pressed) scale else 1f,
+        animationSpec = XmlyMotion.press(),
+        label = "pressScale",
+    )
+    return this
+        .graphicsLayer { scaleX = s; scaleY = s }
+        .clickable(interactionSource = interaction, indication = null) { onClick() }
+}
+
+/** 极简图片加载（轻量，不引 Coil）：字节上限 LRU + 失败负缓存。 */
+private val bitmapCache = object : LinkedHashMap<String, Bitmap>(64, 0.75f, true) {}
+private var bitmapCacheBytes = 0L
+private const val BITMAP_CACHE_MAX_BYTES = 48L * 1024 * 1024
+private val coverNegativeCache = mutableMapOf<String, Long>()
+private val coverLocks = java.util.concurrent.ConcurrentHashMap<String, Any>()
+
+private fun cachedBitmap(url: String): Bitmap? = synchronized(bitmapCache) {
+    bitmapCache[url]
+}
+
+private fun putBitmap(url: String, bmp: Bitmap) {
+    synchronized(bitmapCache) {
+        bitmapCache.remove(url)?.let { bitmapCacheBytes -= it.allocationByteCount }
+        bitmapCache[url] = bmp
+        bitmapCacheBytes += bmp.allocationByteCount
+        val iterator = bitmapCache.entries.iterator()
+        while (bitmapCacheBytes > BITMAP_CACHE_MAX_BYTES && iterator.hasNext()) {
+            val eldest = iterator.next()
+            if (eldest.key == url) break
+            bitmapCacheBytes -= eldest.value.allocationByteCount
+            iterator.remove()
+        }
+    }
+}
+
+private fun loadCoverBitmap(url: String): Bitmap? {
+    cachedBitmap(url)?.let { return it }
+    val now = System.currentTimeMillis()
+    synchronized(coverNegativeCache) {
+        val failedAt = coverNegativeCache[url]
+        if (failedAt != null && now - failedAt < 5 * 60_000) return null
+    }
+    // 同一封面多处同时出现时只发一个请求，其余等结果。
+    val lock = coverLocks.computeIfAbsent(url) { Any() }
+    synchronized(lock) {
+        cachedBitmap(url)?.let { return it }
+        val bmp = fetchCoverBitmap(url)
+        if (bmp == null) {
+            synchronized(coverNegativeCache) {
+                if (coverNegativeCache.size > 200) coverNegativeCache.clear()
+                coverNegativeCache[url] = System.currentTimeMillis()
+            }
+        } else {
+            putBitmap(url, bmp)
+        }
+        return bmp
+    }
+}
+
+private fun fetchCoverBitmap(url: String): Bitmap? {
+    val conn = URL(url).openConnection() as HttpURLConnection
+    conn.connectTimeout = 8000; conn.readTimeout = 10000
+    conn.instanceFollowRedirects = true
+    // xmcdn 对无 UA/Referer 的请求偶尔 403，带上网页端同款头
+    conn.setRequestProperty("User-Agent",
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
+            "(KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36")
+    conn.setRequestProperty("Referer", "https://www.ximalaya.com/")
+    conn.setRequestProperty("Accept", "image/avif,image/webp,image/png,image/jpeg,*/*")
+    try {
+        if (conn.responseCode !in 200..299) return null
+        if (conn.contentLengthLong > 8L * 1024 * 1024) return null
+        val bytes = conn.inputStream.use { input ->
+            val out = java.io.ByteArrayOutputStream()
+            val buf = ByteArray(32 * 1024)
+            var total = 0
+            while (true) {
+                val n = input.read(buf)
+                if (n <= 0) break
+                total += n
+                if (total > 8 * 1024 * 1024) return null
+                out.write(buf, 0, n)
+            }
+            out.toByteArray()
+        }
+        if (bytes.isEmpty()) return null
+        // 大卡/播放页封面降采样到 1400px 内，省内存不糊；尺寸异常直接拒。
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+        var sample = 1
+        while (maxOf(bounds.outWidth, bounds.outHeight) / (sample * 2) >= 1400) sample *= 2
+        return BitmapFactory.decodeByteArray(
+            bytes, 0, bytes.size,
+            BitmapFactory.Options().apply { inSampleSize = sample },
+        )
+    } finally {
+        conn.disconnect()
+    }
+}
+
+@Composable
+fun CoverImage(url: String?, modifier: Modifier = Modifier, corner: Dp = XmlyRadius.CoverSmall, placeholderIconSize: Dp = 26.dp) {
+    val cleanUrl = url?.trim()?.takeIf { it.startsWith("http") }
+    var bitmap by remember(cleanUrl) {
+        mutableStateOf(cleanUrl?.let { cachedBitmap(it) })
+    }
+    LaunchedEffect(cleanUrl) {
+        if (cleanUrl != null && bitmap == null) {
+            bitmap = try {
+                withContext(Dispatchers.IO) { loadCoverBitmap(cleanUrl) }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                null
+            }
+        }
+    }
+    Box(
+        modifier = modifier
+            .clip(RoundedCornerShape(corner))
+            .background(
+                Brush.linearGradient(
+                    listOf(Color(0xFFFFB59A), Color(0xFFF26430), Color(0xFFB83A1B))
+                )
+            ),
+        contentAlignment = Alignment.Center,
+    ) {
+        val bmp = bitmap
+        if (bmp != null) {
+            // 真封面到达时 SinOut 淡入 + 1.04→1 轻落位，不硬切
+            val coverAlpha = remember(cleanUrl) { Animatable(0f) }
+            LaunchedEffect(cleanUrl) { coverAlpha.animateTo(1f, XmlyMotion.fadeInSpec(320)) }
+            Image(
+                bitmap = bmp.asImageBitmap(),
+                contentDescription = null,
+                modifier = Modifier.fillMaxSize().graphicsLayer {
+                    alpha = coverAlpha.value
+                    val cs = 1.04f - 0.04f * coverAlpha.value
+                    scaleX = cs; scaleY = cs
+                },
+                contentScale = ContentScale.Crop,
+            )
+        } else {
+            // 占位也要有层次：斜光圆 + 音符，而不是一块纯色
+            Canvas(Modifier.fillMaxSize()) {
+                drawCircle(Color.White.copy(alpha = 0.16f), radius = size.minDimension * 0.55f,
+                    center = Offset(size.width * 0.85f, size.height * 0.08f))
+                drawCircle(Color.Black.copy(alpha = 0.10f), radius = size.minDimension * 0.48f,
+                    center = Offset(size.width * 0.05f, size.height * 0.95f))
+            }
+            if (placeholderIconSize > 0.dp) Icon(
+                imageVector = MiuixIcons.Regular.Music,
+                contentDescription = null,
+                tint = Color.White.copy(alpha = 0.92f),
+                modifier = Modifier.size(placeholderIconSize),
+            )
+        }
+        // 封面发丝内描边，深色封面压在白卡上不糊边
+        Box(
+            Modifier.fillMaxSize()
+                .border(0.5.dp, Color.Black.copy(alpha = 0.06f), RoundedCornerShape(corner))
+        )
+    }
+}
+
+/**
+ * 玻璃浮层（v2 真 backdrop）：
+ * [backdrop] 非空时用 miuix-blur drawBackdrop——底下滚动内容被实时
+ * 捕获、模糊（24dp）、白色混色提亮、饱和微增，再叠 BloomStroke
+ * 高光描边；为空时降级半透明 + 高光描边（搜索框等内容层内元素）。
+ */
+@Composable
+fun GlassBar(
+    modifier: Modifier = Modifier,
+    backdrop: LayerBackdrop? = null,
+    corner: Dp = XmlyRadius.Glass,
+    contentPadding: Dp = 14.dp,
+    content: @Composable () -> Unit,
+) {
+    val shape = RoundedCornerShape(corner)
+    val density = LocalDensity.current.density
+    val colors = BlurDefaults.blurColors(
+        blendColors = listOf(BlendColorEntry(XmlyColors.GlassTint)),
+        brightness = 0.04f,
+        saturation = 1.18f,
+    )
+    val glassModifier = if (backdrop != null && !forceGlassFallback) {
+        Modifier.drawBackdrop(
+            backdrop = backdrop,
+            shape = { shape },
+            effects = {
+                blur(24f * density) // miuix-blur 半径是像素，不是 dp
+                blendColors(colors)
+            },
+            highlight = { Highlight.GlassStrokeMiddleLight },
+        )
+    } else {
+        Modifier
+            .clip(shape)
+            .background(XmlyColors.GlassFallback)
+            .border(0.8.dp, XmlyColors.GlassBorder, shape)
+    }
+    Box(
+        modifier = modifier
+            .shadow(
+                elevation = 14.dp,
+                shape = shape,
+                clip = false,
+                ambientColor = XmlyColors.Shadow.copy(alpha = 0.16f),
+                spotColor = XmlyColors.Shadow.copy(alpha = 0.22f),
+            )
+            .then(glassModifier)
+            // 安全提亮层：即使 backdrop 捕获异常（透明层模糊成深灰），
+            // 玻璃也永远是浅色，不再出现深灰大块盖住图标文字。
+            .background(XmlyColors.GlassSafety, shape)
+            .padding(horizontal = contentPadding, vertical = 8.dp)
+    ) { content() }
+}
+
+/** 玻璃圆钮（返回/收起等浮在内容上的小按钮）。 */
+@Composable
+fun GlassCircleButton(
+    backdrop: LayerBackdrop? = null,
+    size: Dp = 40.dp,
+    onClick: () -> Unit,
+    content: @Composable () -> Unit,
+) {
+    val density = LocalDensity.current.density
+    val colors = BlurDefaults.blurColors(
+        blendColors = listOf(BlendColorEntry(XmlyColors.GlassTint)),
+        brightness = 0.04f,
+        saturation = 1.18f,
+    )
+    val glassModifier = if (backdrop != null && !forceGlassFallback) {
+        Modifier.drawBackdrop(
+            backdrop = backdrop,
+            shape = { CircleShape },
+            effects = {
+                blur(18f * density)
+                blendColors(colors)
+            },
+            highlight = { Highlight.GlassStrokeSmallLight },
+        )
+    } else {
+        Modifier.clip(CircleShape)
+            .background(XmlyColors.GlassFallback)
+            .border(0.8.dp, XmlyColors.GlassBorder, CircleShape)
+    }
+    Box(
+        modifier = Modifier
+            .size(size)
+            .shadow(10.dp, CircleShape, clip = false,
+                ambientColor = XmlyColors.Shadow.copy(alpha = 0.14f),
+                spotColor = XmlyColors.Shadow.copy(alpha = 0.18f))
+            .then(glassModifier)
+            .background(XmlyColors.GlassSafety.copy(alpha = 0.30f), CircleShape)
+            .pressClickable(scale = 0.92f, onClick = onClick),
+        contentAlignment = Alignment.Center,
+    ) { content() }
+}
+
+@Composable
+fun AlbumRow(album: Album, entranceIndex: Int = 0, onClick: () -> Unit) {
+    Row(
+        modifier = Modifier
+            .entrance(entranceIndex, key = album.id)
+            .fillMaxWidth()
+            .shadow(6.dp, RoundedCornerShape(XmlyRadius.Row), clip = false,
+                ambientColor = XmlyColors.Shadow.copy(alpha = 0.05f),
+                spotColor = XmlyColors.Shadow.copy(alpha = 0.08f))
+            .clip(RoundedCornerShape(XmlyRadius.Row))
+            .background(XmlyColors.Card)
+            .border(0.5.dp, XmlyColors.CardBorder, RoundedCornerShape(XmlyRadius.Row))
+            .pressClickable(scale = 0.985f, onClick = onClick)
+            .padding(12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        CoverImage(album.coverUrl, Modifier.size(60.dp), corner = XmlyRadius.CoverSmall)
+        Spacer(Modifier.width(14.dp))
+        Column(Modifier.weight(1f)) {
+            Text(
+                album.title, style = XmlyType.Body,
+                color = XmlyColors.TextPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis,
+            )
+            Spacer(Modifier.height(3.dp))
+            Text(
+                listOfNotNull(
+                    album.anchorName,
+                    if (album.playCount > 0) "${formatCount(album.playCount)} 播放" else null,
+                    if (album.trackCount > 0) "${album.trackCount} 集" else null,
+                    if (album.isPaid) "付费" else null,
+                ).joinToString(" · "),
+                style = XmlyType.Meta, color = XmlyColors.TextSecondary, maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            album.intro?.takeIf { it.isNotBlank() }?.let {
+                Spacer(Modifier.height(3.dp))
+                Text(it, style = XmlyType.Meta, color = XmlyColors.TextTertiary,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+        }
+        Spacer(Modifier.width(6.dp))
+        Icon(
+            imageVector = MiuixIcons.Regular.ChevronForward,
+            contentDescription = null,
+            tint = XmlyColors.TextTertiary,
+            modifier = Modifier.size(18.dp),
+        )
+    }
+}
+
+@Composable
+fun ChannelPill(text: String, selected: Boolean, iconKind: Int = -1, onClick: () -> Unit) {
+    val bgColor by animateColorAsState(
+        targetValue = if (selected) XmlyColors.TextPrimary else XmlyColors.ChipBg,
+        animationSpec = XmlyMotion.fadeInSpec(220), label = "channelBg",
+    )
+    val fgColor by animateColorAsState(
+        targetValue = if (selected) XmlyColors.InverseFg else XmlyColors.TextPrimary,
+        animationSpec = XmlyMotion.fadeInSpec(220), label = "channelFg",
+    )
+    Row(
+        modifier = Modifier
+            .shadow(if (selected) 8.dp else 0.dp, CircleShape, clip = false,
+                ambientColor = XmlyColors.Shadow.copy(alpha = 0.18f),
+                spotColor = XmlyColors.Shadow.copy(alpha = 0.22f))
+            .clip(CircleShape)
+            .background(bgColor)
+            .pressClickable(scale = 0.94f, onClick = onClick)
+            .padding(horizontal = 15.dp, vertical = 9.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        if (iconKind >= 0) {
+            ChannelGlyph(iconKind, if (selected) fgColor else XmlyColors.Accent)
+            Spacer(Modifier.width(6.dp))
+        }
+        Text(
+            text, style = XmlyType.BodyRegular,
+            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+            color = fgColor,
+        )
+    }
+}
+
+/** 频道小图标（自绘：星/书/麦克风/音符/月亮/柱/声波），选中反白、未选橙。 */
+@Composable
+private fun ChannelGlyph(kind: Int, color: Color) {
+    Canvas(Modifier.size(16.dp)) {
+        val w = size.width; val h = size.height
+        when (kind % 7) {
+            0 -> { // 星
+                val path = Path()
+                for (i in 0 until 10) {
+                    val r = if (i % 2 == 0) w * 0.48f else w * 0.20f
+                    val a = -Math.PI / 2 + i * Math.PI / 5
+                    val x = w / 2 + (r * kotlin.math.cos(a)).toFloat()
+                    val y = h / 2 + (r * kotlin.math.sin(a)).toFloat()
+                    if (i == 0) path.moveTo(x, y) else path.lineTo(x, y)
+                }
+                path.close(); drawPath(path, color)
+            }
+            1 -> { // 书：两页
+                drawRoundRect(color, Offset(w*0.08f, h*0.14f), androidx.compose.ui.geometry.Size(w*0.38f, h*0.72f),
+                    androidx.compose.ui.geometry.CornerRadius(w*0.08f, w*0.08f))
+                drawRoundRect(color.copy(alpha=0.55f), Offset(w*0.54f, h*0.14f), androidx.compose.ui.geometry.Size(w*0.38f, h*0.72f),
+                    androidx.compose.ui.geometry.CornerRadius(w*0.08f, w*0.08f))
+            }
+            2 -> { // 麦克风
+                drawRoundRect(color, Offset(w*0.36f, h*0.06f), androidx.compose.ui.geometry.Size(w*0.28f, h*0.52f),
+                    androidx.compose.ui.geometry.CornerRadius(w*0.14f, w*0.14f))
+                drawArc(color, 0f, 180f, false, Offset(w*0.16f, h*0.30f),
+                    androidx.compose.ui.geometry.Size(w*0.68f, h*0.52f),
+                    style = androidx.compose.ui.graphics.drawscope.Stroke(width = w*0.11f))
+                drawLine(color, Offset(w/2, h*0.82f), Offset(w/2, h*0.96f), strokeWidth = w*0.11f)
+            }
+            3 -> { // 音符
+                drawCircle(color, w*0.17f, Offset(w*0.30f, h*0.78f))
+                drawLine(color, Offset(w*0.46f, h*0.78f), Offset(w*0.46f, h*0.16f), strokeWidth = w*0.12f)
+                val path = Path().apply {
+                    moveTo(w*0.46f, h*0.16f); quadraticTo(w*0.82f, h*0.22f, w*0.86f, h*0.46f)
+                    quadraticTo(w*0.66f, h*0.34f, w*0.46f, h*0.34f); close()
+                }
+                drawPath(path, color)
+            }
+            4 -> { // 月亮（儿童睡前）
+                drawCircle(color, w*0.42f, Offset(w*0.44f, h*0.52f))
+                drawCircle(XmlyColors.ChipBg, w*0.36f, Offset(w*0.66f, h*0.36f))
+            }
+            5 -> { // 柱（历史）
+                listOf(0.14f, 0.42f, 0.70f).forEach { x ->
+                    drawRoundRect(color, Offset(w*x, h*0.26f), androidx.compose.ui.geometry.Size(w*0.16f, h*0.56f),
+                        androidx.compose.ui.geometry.CornerRadius(w*0.05f, w*0.05f))
+                }
+                drawRoundRect(color, Offset(w*0.06f, h*0.12f), androidx.compose.ui.geometry.Size(w*0.88f, h*0.11f),
+                    androidx.compose.ui.geometry.CornerRadius(w*0.05f, w*0.05f))
+                drawRoundRect(color, Offset(w*0.06f, h*0.84f), androidx.compose.ui.geometry.Size(w*0.88f, h*0.11f),
+                    androidx.compose.ui.geometry.CornerRadius(w*0.05f, w*0.05f))
+            }
+            else -> { // 声波（播客）
+                listOf(0.35f, 0.75f, 1f, 0.6f).forEachIndexed { i, f ->
+                    val bh = h * f
+                    drawRoundRect(color, Offset(w*(0.08f+i*0.24f), (h-bh)/2),
+                        androidx.compose.ui.geometry.Size(w*0.13f, bh),
+                        androidx.compose.ui.geometry.CornerRadius(w*0.06f, w*0.06f))
+                }
+            }
+        }
+    }
+}
+
+/**
+ * 声波形进度（v3 播放页）：确定性伪波形柱，已播橙、未播浅；
+ * 点按/横拖都 seek。波形只是进度可视化，不冒充真实音频波形数据。
+ */
+@Composable
+fun WaveformProgress(fraction: Float, onSeekFraction: (Float) -> Unit) {
+    // 进度每秒一跳，波形已播界用 950ms 线性补间平滑推进；
+    // 横拖时先预览目标位置，松手才真正 seek，避免拖动中 seek 风暴。
+    var dragFraction by remember { mutableStateOf<Float?>(null) }
+    val smoothFraction by animateFloatAsState(
+        targetValue = dragFraction ?: fraction,
+        animationSpec = tween(if (dragFraction != null) 0 else 950),
+        label = "waveProgress",
+    )
+    val bars = 56
+    Canvas(
+        Modifier.fillMaxWidth().height(44.dp)
+            .pointerInputSeek(
+                onPreview = { dragFraction = it },
+                onCommit = { f ->
+                    dragFraction = null
+                    onSeekFraction(f)
+                },
+                onCancel = { dragFraction = null },
+            )
+    ) {
+        val slot = size.width / bars
+        val barW = slot * 0.52f
+        for (i in 0 until bars) {
+            val t = i.toFloat() / bars
+            val amp = 0.22f + 0.78f * kotlin.math.abs(
+                kotlin.math.sin(i * 1.7f) * 0.6f + kotlin.math.sin(i * 0.53f + 1.3f) * 0.4f
+            ).coerceIn(0f, 1f)
+            val bh = size.height * amp
+            val played = t <= smoothFraction
+            drawRoundRect(
+                color = if (played) XmlyColors.Accent else XmlyColors.TextTertiary.copy(alpha = 0.45f),
+                topLeft = Offset(i * slot + (slot - barW) / 2, (size.height - bh) / 2),
+                size = androidx.compose.ui.geometry.Size(barW, bh),
+                cornerRadius = androidx.compose.ui.geometry.CornerRadius(barW / 2, barW / 2),
+            )
+        }
+    }
+}
+
+@Composable
+private fun Modifier.pointerInputSeek(
+    onPreview: (Float) -> Unit,
+    onCommit: (Float) -> Unit,
+    onCancel: () -> Unit,
+): Modifier {
+    // seek lambda 每次重组都换：用 updatedState + 稳定 pointerInput key，
+    // 否则播放进度每秒刷新会重启手势检测，横拖中途断掉。
+    val preview by rememberUpdatedState(onPreview)
+    val commit by rememberUpdatedState(onCommit)
+    val cancel by rememberUpdatedState(onCancel)
+    return this.pointerInput(Unit) {
+        awaitPointerEventScope {
+            while (true) {
+                val down = awaitFirstDown(requireUnconsumed = false)
+                if (size.width <= 0) continue
+                var fraction = (down.position.x / size.width).coerceIn(0f, 1f)
+                preview(fraction)
+                var committed = false
+                try {
+                    val completed = drag(down.id) { change ->
+                        fraction = (change.position.x / size.width).coerceIn(0f, 1f)
+                        preview(fraction)
+                        change.consume()
+                    }
+                    if (completed) {
+                        commit(fraction)
+                        committed = true
+                    }
+                } finally {
+                    if (!committed) cancel()
+                }
+            }
+        }
+    }
+}
+
+/** 元信息小药丸（集数/播放量/连载状态）。 */
+@Composable
+fun MetaChip(text: String, accent: Boolean = false) {
+    Box(
+        modifier = Modifier
+            .clip(CircleShape)
+            .background(if (accent) XmlyColors.AccentSoft else XmlyColors.ChipBg)
+            .padding(horizontal = 10.dp, vertical = 4.dp)
+    ) {
+        Text(
+            text, style = XmlyType.Caption,
+            fontWeight = FontWeight.Medium,
+            color = if (accent) XmlyColors.AccentDeep else XmlyColors.TextSecondary,
+        )
+    }
+}
+
+/** 自绘播放/暂停字形（miuix Play/Pause 偏细，主按钮要实心分量）。 */
+@Composable
+fun PlayPauseGlyph(playing: Boolean, color: Color, size: Dp = 26.dp) {
+    val glyphScale = remember { Animatable(1f) }
+    LaunchedEffect(playing) {
+        glyphScale.snapTo(0.72f)
+        glyphScale.animateTo(1f, XmlyMotion.tab())
+    }
+    Canvas(Modifier.size(size).graphicsLayer {
+        scaleX = glyphScale.value; scaleY = glyphScale.value
+    }) {
+        if (playing) {
+            val w = this.size.width * 0.26f
+            val gap = this.size.width * 0.16f
+            val top = this.size.height * 0.16f
+            val h = this.size.height * 0.68f
+            val r = androidx.compose.ui.geometry.CornerRadius(w * 0.35f, w * 0.35f)
+            drawRoundRect(color, Offset(this.size.width / 2 - gap / 2 - w, top),
+                androidx.compose.ui.geometry.Size(w, h), r)
+            drawRoundRect(color, Offset(this.size.width / 2 + gap / 2, top),
+                androidx.compose.ui.geometry.Size(w, h), r)
+        } else {
+            val path = Path().apply {
+                moveTo(this@Canvas.size.width * 0.30f, this@Canvas.size.height * 0.18f)
+                lineTo(this@Canvas.size.width * 0.82f, this@Canvas.size.height * 0.50f)
+                lineTo(this@Canvas.size.width * 0.30f, this@Canvas.size.height * 0.82f)
+                close()
+            }
+            drawPath(path, color)
+        }
+    }
+}
+
+/** 自绘上一集/下一集字形。 */
+@Composable
+fun SkipGlyph(next: Boolean, color: Color, size: Dp = 30.dp) {
+    Canvas(Modifier.size(size)) {
+        val w = size.toPx(); val h = size.toPx()
+        val barW = w * 0.11f
+        val tri = Path().apply {
+            if (next) {
+                moveTo(w * 0.18f, h * 0.22f); lineTo(w * 0.68f, h * 0.50f)
+                lineTo(w * 0.18f, h * 0.78f); close()
+            } else {
+                moveTo(w * 0.82f, h * 0.22f); lineTo(w * 0.32f, h * 0.50f)
+                lineTo(w * 0.82f, h * 0.78f); close()
+            }
+        }
+        drawPath(tri, color)
+        drawRoundRect(
+            color,
+            topLeft = Offset(if (next) w * 0.74f else w * 0.15f, h * 0.22f),
+            size = androidx.compose.ui.geometry.Size(barW, h * 0.56f),
+            cornerRadius = androidx.compose.ui.geometry.CornerRadius(barW / 2, barW / 2),
+        )
+    }
+}
+
+/** 正在播放的三柱均衡器：三柱错峰上下跳动（替代 ♪ 文本符号）。 */
+@Composable
+fun EqualizerBars(color: Color, modifier: Modifier = Modifier, playing: Boolean = true) {
+    // 暂停时停无限动画：当前集行在专辑/列表页常驻，暂停还跳柱子
+    // 是纯耗电（2026-12-26 性能审计）。
+    val motionEnabled = rememberMotionEnabled() && playing
+    // 关动画时不建无限过渡：省电，也避免渲染测试 looper 永不 idle
+    val phases = if (motionEnabled) {
+        val transition = rememberInfiniteTransition(label = "equalizer")
+        listOf(0, 180, 360).map { offset ->
+            transition.animateFloat(
+                initialValue = 0.35f, targetValue = 1f,
+                animationSpec = infiniteRepeatable(
+                    animation = tween(520, delayMillis = offset, easing = top.yukonga.miuix.kmp.anim.SinOutEasing),
+                    repeatMode = RepeatMode.Reverse,
+                ),
+                label = "eqBar$offset",
+            ).value
+        }
+    } else listOf(0.45f, 1f, 0.65f)
+    Canvas(modifier.size(width = 18.dp, height = 16.dp)) {
+        val heights = phases
+        val barW = size.width * 0.20f
+        heights.forEachIndexed { i, frac ->
+            val bh = size.height * frac
+            drawRoundRect(
+                color,
+                topLeft = Offset(size.width * (0.08f + i * 0.34f), size.height - bh),
+                size = androidx.compose.ui.geometry.Size(barW, bh),
+                cornerRadius = androidx.compose.ui.geometry.CornerRadius(barW / 2, barW / 2),
+            )
+        }
+    }
+}

@@ -1,0 +1,20 @@
+// Robolectric 截图 harness 专用 init script（2026-12-22）。
+//
+// 本机 Java/Gradle 出网到 repo.maven.apache.org 被代理拦（403/TLS 断），
+// dl.google.com 正常。tools/seed_robolectric_repo.py 用 curl 把
+// Robolectric 依赖闭包下到本地仓库；本脚本把本地仓库排到仓库列表
+// 最前面，Robolectric 相关 artifact 本地命中即停、不查 Maven Central。
+// mavenCentral 本身保留：App 既有依赖的缓存元数据绑在它身上，
+// 删掉会让 kotlin-stdlib 等已缓存依赖解析失败。
+// 只通过命令行 -I 传入，不影响正常打包/发版的仓库配置。
+//
+// 用法见 app/src/test/java/com/lin/filmcam/device/DeviceSkinScreenshotTest.kt
+settingsEvaluated { settings ->
+    settings.dependencyResolutionManagement.repositories { repos ->
+        def local = repos.maven {
+            url = new File(gradle.gradleUserHomeDir, 'robolectric-maven-repo').toURI()
+        }
+        repos.remove(local)
+        repos.add(0, local)
+    }
+}

@@ -1,0 +1,4 @@
+<resources>
+    <string name="app_name">听屿</string>
+    <string name="notification_channel_playback">播放</string>
+</resources>

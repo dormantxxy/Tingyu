@@ -1,0 +1,12 @@
+.gradle/
+.kotlin/
+build/
+app/build/
+local.properties
+*.apk
+*.aab
+__pycache__/
+mockups/
+icon-candidates/
+icon-candidates-v2/
+icon-candidates-v3/
