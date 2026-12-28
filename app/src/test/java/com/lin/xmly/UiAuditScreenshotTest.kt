@@ -136,6 +136,8 @@ class UiAuditScreenshotTest {
             activity.contentResolver,
             android.provider.Settings.Global.ANIMATOR_DURATION_SCALE, 0f,
         )
+        // 清掉其他测试留下的队列快照，避免恢复态触发真网络补队列。
+        com.lin.xmly.data.QueueStore(activity).clear()
         val player = PlayerController(activity, connectService = false)
         val cookieStore = com.lin.xmly.data.CookieStore(activity)
         activity.setContent {

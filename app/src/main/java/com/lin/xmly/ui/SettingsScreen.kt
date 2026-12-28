@@ -54,6 +54,7 @@ import com.lin.xmly.feedback.FeedbackClient
 import com.lin.xmly.feedback.FeedbackInput
 import com.lin.xmly.feedback.MyFeedback
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.launch
 import top.yukonga.miuix.kmp.basic.Icon
@@ -91,6 +92,16 @@ fun SettingsScreen(
 ) {
     var confirmClearCache by remember { mutableStateOf(false) }
     var confirmClearHistory by remember { mutableStateOf(false) }
+    // 两段确认 4 秒不点自动取消；条数清零后确认态一并复位，
+    // 不残留「确认清空」等下次有数据时一点就清
+    LaunchedEffect(confirmClearCache) {
+        if (confirmClearCache) { delay(4_000); confirmClearCache = false }
+    }
+    LaunchedEffect(confirmClearHistory) {
+        if (confirmClearHistory) { delay(4_000); confirmClearHistory = false }
+    }
+    LaunchedEffect(downloadsCount) { if (downloadsCount == 0) confirmClearCache = false }
+    LaunchedEffect(historyCount) { if (historyCount == 0) confirmClearHistory = false }
     Column(
         modifier = Modifier.fillMaxSize().statusBarsPadding()
             .padding(horizontal = XmlySpace.Page).imePadding()
@@ -301,11 +312,18 @@ fun FeedbackScreen(
     var myFeedback by remember { mutableStateOf(initialMyFeedback) }
     var myFeedbackError by remember { mutableStateOf<String?>(null) }
     var myFeedbackLoading by remember { mutableStateOf(false) }
+    var myFeedbackRefreshPending by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
-    fun refreshMyFeedback() {
+    // force=true（提交成功后刷新）不被 loading 守卫吞：正在加载时
+    // 先记 pending，当前加载一结束立刻再拉一次，保证新反馈出现；
+    // 普通刷新仍防重复并发。
+    fun refreshMyFeedback(force: Boolean = false) {
         val loader = onLoadMyFeedback ?: return
-        if (myFeedbackLoading) return
+        if (myFeedbackLoading) {
+            if (force) myFeedbackRefreshPending = true
+            return
+        }
         myFeedbackLoading = true
         scope.launch {
             try {
@@ -316,6 +334,10 @@ fun FeedbackScreen(
                 myFeedbackError = e.message ?: "网络不通"
             } finally {
                 myFeedbackLoading = false
+                if (myFeedbackRefreshPending) {
+                    myFeedbackRefreshPending = false
+                    refreshMyFeedback(force = true)
+                }
             }
         }
     }
@@ -328,16 +350,24 @@ fun FeedbackScreen(
             scope.launch {
                 val encoded = withContext(Dispatchers.IO) {
                     runCatching {
-                        val bytes = context.contentResolver.openInputStream(uri)
-                            ?.use { it.readBytes() } ?: return@runCatching null
+                        // 两遍流式：先 bounds 只读尺寸算采样率，再开新流
+                        // 采样解码；绝不 readBytes 把整张原图读进内存
+                        // （大截图/原图直接 OOM）。
                         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-                        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+                        context.contentResolver.openInputStream(uri)?.use { input ->
+                            BitmapFactory.decodeStream(input, null, bounds)
+                        } ?: return@runCatching null
+                        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
+                            return@runCatching null
+                        }
                         var sample = 1
                         while (maxOf(bounds.outWidth, bounds.outHeight) / sample > 1280) sample *= 2
-                        val bitmap = BitmapFactory.decodeByteArray(
-                            bytes, 0, bytes.size,
-                            BitmapFactory.Options().apply { inSampleSize = sample },
-                        ) ?: return@runCatching null
+                        val bitmap = context.contentResolver.openInputStream(uri)?.use { input ->
+                            BitmapFactory.decodeStream(
+                                input, null,
+                                BitmapFactory.Options().apply { inSampleSize = sample },
+                            )
+                        } ?: return@runCatching null
                         val out = java.io.ByteArrayOutputStream()
                         bitmap.compress(android.graphics.Bitmap.CompressFormat.JPEG, 80, out)
                         bitmap to Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
@@ -535,7 +565,7 @@ fun FeedbackScreen(
                                                 screenshotBitmap = null
                                                 onSaveFeedback("")
                                                 feedbackNote = "已发送，谢谢反馈（编号 #$id）"
-                                                refreshMyFeedback()
+                                                refreshMyFeedback(force = true)
                                             } catch (e: Exception) {
                                                 if (e is kotlinx.coroutines.CancellationException) throw e
                                                 feedbackNote =

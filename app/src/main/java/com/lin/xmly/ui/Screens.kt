@@ -23,6 +23,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -78,6 +79,7 @@ import com.lin.xmly.data.Playlist
 import com.lin.xmly.data.ThemeMode
 import com.lin.xmly.data.formatBytes
 import com.lin.xmly.player.PlayerController
+import kotlinx.coroutines.delay
 import top.yukonga.miuix.kmp.basic.Icon
 import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.blur.LayerBackdrop
@@ -189,6 +191,11 @@ fun HomeScreen(
     onRemoveSearchHistory: (String) -> Unit = {},
     onClearSearchHistory: () -> Unit = {},
     bottomInset: androidx.compose.ui.unit.Dp = 190.dp,
+    // 继续收听「正在听」标记的真实播放状态，供 MainActivity 传
+    // player.currentTrack?.id / player.isPlaying。默认 -1 = 未传，
+    // 保持旧行为（首卡标「正在听」）；显式传 null = 当前无播放。
+    currentTrackId: Long? = -1L,
+    isPlaying: Boolean = false,
 ) {
     var searchFocused by remember { mutableStateOf(false) }
     val hour = remember { java.util.Calendar.getInstance().get(java.util.Calendar.HOUR_OF_DAY) }
@@ -199,7 +206,8 @@ fun HomeScreen(
         else -> "晚上好"
     }
     // 正在听 / 连续在听：云端与本机合并，按专辑去重。
-    // 本机刚听的不能被旧云端记录盖掉；同一集取断点较远者。
+    // 同一集以时间新的一边为准（倒回去重听也要延续新位置），
+    // 不能取较远者把续播顶回早已听过的地方。
     val listening = remember(cloudHistory, history) {
         val cloud = cloudHistory.map {
             ListeningEntry(it.track, it.albumTitle, it.coverUrl,
@@ -213,13 +221,8 @@ fun HomeScreen(
         for (entry in (cloud + local).sortedByDescending { it.updatedAtMs }) {
             val key = if (entry.track.albumId > 0) entry.track.albumId else -entry.track.id
             val existing = merged[key]
-            merged[key] = when {
-                existing == null -> entry
-                existing.track.id == entry.track.id &&
-                    entry.positionMs > existing.positionMs ->
-                    existing.copy(positionMs = entry.positionMs)
-                else -> existing
-            }
+            // 已按时间倒序遍历，先到的就是最新记录，直接保留。
+            if (existing == null) merged[key] = entry
         }
         merged.values.sortedByDescending { it.updatedAtMs }.take(8)
     }
@@ -236,7 +239,7 @@ fun HomeScreen(
                 Text(
                     (listening.firstOrNull()?.albumTitle?.takeIf { it.isNotBlank() }?.take(8)
                         ?: continueLabel)?.let { "$greeting，继续听$it" }
-                        ?: "轻快地听，别的都别管",
+                        ?: "$greeting，今天想听点什么",
                     style = XmlyType.Meta, color = XmlyColors.TextSecondary,
                     maxLines = 1, overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.padding(bottom = 6.dp),
@@ -334,7 +337,7 @@ fun HomeScreen(
                         style = XmlyType.Caption, color = XmlyColors.TextTertiary)
                 }
                 Spacer(Modifier.height(12.dp))
-                ListeningRow(listening, onPlayHistory)
+                ListeningRow(listening, onPlayHistory, currentTrackId, isPlaying)
             }
         }
         if (albums.isNotEmpty()) {
@@ -388,16 +391,28 @@ private data class ListeningEntry(
 )
 
 /**
- * 正在听 / 连续在听横滑封面卡（参考官方首页）：首张「正在听」，
- * 其余「连续在听」；封面全幅 + 底部渐变 + 剩余时长药丸 + 断点进度线。
+ * 正在听 / 连续在听横滑封面卡（参考官方首页）：封面全幅 + 底部渐变 +
+ * 剩余时长药丸 + 断点进度线。「正在听」按真实播放状态标：当前集
+ * 播放中标「正在听」、暂停标「已暂停」，其余「连续在听」；
+ * currentTrackId=-1（未传）时保持旧行为首卡标「正在听」。
  */
 @Composable
 private fun ListeningRow(
     entries: List<ListeningEntry>,
     onPlay: (Track, String, String?, Long) -> Unit,
+    currentTrackId: Long? = -1L,
+    isPlaying: Boolean = false,
 ) {
     LazyRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
         itemsIndexed(entries) { index, entry ->
+            val isCurrent = currentTrackId != null && currentTrackId > 0 &&
+                entry.track.id == currentTrackId
+            val stateLabel = when {
+                isCurrent && isPlaying -> "正在听"
+                isCurrent -> "已暂停"
+                currentTrackId == -1L && index == 0 -> "正在听"
+                else -> "连续在听"
+            }
             val durationMs = entry.track.durationSec * 1000L
             val remainMs = durationMs - entry.positionMs
             val pill = when {
@@ -432,7 +447,7 @@ private fun ListeningRow(
                         .padding(start = 12.dp, end = 12.dp, bottom = 12.dp)
                 ) {
                     Text(
-                        if (index == 0) "正在听" else "连续在听",
+                        stateLabel,
                         style = XmlyType.Meta, fontWeight = FontWeight.SemiBold,
                         color = Color.White,
                     )
@@ -450,9 +465,13 @@ private fun ListeningRow(
                             .padding(horizontal = 10.dp, vertical = 5.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        PlayPauseGlyph(playing = false, color = Color.White, size = 11.dp)
+                        PlayPauseGlyph(
+                            playing = isCurrent && isPlaying,
+                            color = Color.White, size = 11.dp,
+                        )
                         Spacer(Modifier.width(5.dp))
-                        Text(pill, style = XmlyType.Caption,
+                        Text(if (isCurrent && isPlaying) "正在播放" else pill,
+                            style = XmlyType.Caption,
                             fontWeight = FontWeight.SemiBold, color = Color.White,
                             maxLines = 1)
                     }
@@ -644,6 +663,9 @@ fun AlbumScreen(
     onOpenComments: (() -> Unit)? = null,
     onAddToPlaylist: ((Track) -> Unit)? = null,
     bottomInset: androidx.compose.ui.unit.Dp = 190.dp,
+    // 曲目加载失败/为空时的重试入口，供 MainActivity 接重新拉曲目；
+    // 未传则不显示重试按钮（不放点了没反应的假入口）。
+    onRetryTracks: (() -> Unit)? = null,
 ) {
     Column(
         modifier = Modifier.fillMaxSize().statusBarsPadding()
@@ -726,15 +748,52 @@ fun AlbumScreen(
                 Text("${tracks.size} 集 · 点右侧缓存可离线听", style = XmlyType.Caption, color = XmlyColors.TextTertiary)
             }
         }
-        if (loading) {
+        // 空/错状态不挂满高空白卡：曲目为空时只显示一张紧凑状态卡
+        // （加载中/失败原因 + 重试入口），有曲目时错误信息在列表上方
+        // 带重试（加载更多失败也能重试）。
+        if (loading && tracks.isNotEmpty()) {
             Spacer(Modifier.height(12.dp))
             Text("加载曲目中…", style = XmlyType.Meta, color = XmlyColors.TextSecondary)
         }
-        message?.let {
+        if (tracks.isNotEmpty()) message?.let {
             Spacer(Modifier.height(12.dp))
-            Text(it, style = XmlyType.Meta, color = XmlyColors.Accent, lineHeight = 19.sp)
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(it, style = XmlyType.Meta, color = XmlyColors.Accent,
+                    lineHeight = 19.sp, modifier = Modifier.weight(1f))
+                if (onRetryTracks != null && !loading) {
+                    Spacer(Modifier.width(10.dp))
+                    GlassPill("重试") { onRetryTracks() }
+                }
+            }
         }
         Spacer(Modifier.height(14.dp))
+        if (tracks.isEmpty()) {
+            Column(
+                Modifier.fillMaxWidth()
+                    .shadow(6.dp, RoundedCornerShape(XmlyRadius.Card), clip = false,
+                        ambientColor = XmlyColors.Shadow.copy(alpha = 0.05f),
+                        spotColor = XmlyColors.Shadow.copy(alpha = 0.08f))
+                    .clip(RoundedCornerShape(XmlyRadius.Card))
+                    .background(XmlyColors.Card)
+                    .border(0.5.dp, XmlyColors.CardBorder, RoundedCornerShape(XmlyRadius.Card))
+                    .padding(20.dp)
+            ) {
+                Text(
+                    when {
+                        loading -> "加载曲目中…"
+                        message != null -> message
+                        else -> "暂无曲目，这个专辑可能已下架或需要登录后查看"
+                    },
+                    style = XmlyType.BodyRegular,
+                    color = if (loading) XmlyColors.TextSecondary else XmlyColors.Accent,
+                    lineHeight = 21.sp,
+                )
+                if (!loading && onRetryTracks != null) {
+                    Spacer(Modifier.height(14.dp))
+                    GlassPill("重新加载") { onRetryTracks() }
+                }
+            }
+        } else {
         // 曲目收进一张白卡，发丝分隔线，正在播放行橙底 + 均衡器
         LazyColumn(
             modifier = Modifier.fillMaxSize()
@@ -848,6 +907,7 @@ fun AlbumScreen(
             }
             item { Spacer(Modifier.height(bottomInset)) }
         }
+        }
     }
 }
 
@@ -899,7 +959,8 @@ fun PlayerScreen(
                 Spacer(Modifier.weight(1f))
                 // 专辑名玻璃药丸（无专辑名不显示空药丸）
                 if (player.currentAlbumTitle.isNotBlank()) Box(
-                    modifier = Modifier.clip(CircleShape)
+                    // 长专辑名封顶宽度省略，不把返回钮/右侧留白挤没
+                    modifier = Modifier.widthIn(max = 190.dp).clip(CircleShape)
                         .background(XmlyColors.GlassFallback)
                         .border(0.8.dp, XmlyColors.GlassBorder, CircleShape)
                         .padding(horizontal = 16.dp, vertical = 8.dp)
@@ -1291,6 +1352,23 @@ fun MineScreen(
     var confirmLogout by remember { mutableStateOf(false) }
     var confirmClearDownloads by remember { mutableStateOf(false) }
     var confirmClearHistory by remember { mutableStateOf(false) }
+    // 两段确认复位：登录态变化（退出后又登录/登录后退出）全部清掉，
+    // 避免回来时按钮还停在「确认退出」一点就真退；进入确认态 4 秒
+    // 不点自动取消，下方另有显式「取消」路径。
+    LaunchedEffect(loggedIn) {
+        confirmLogout = false
+        confirmClearDownloads = false
+        confirmClearHistory = false
+    }
+    LaunchedEffect(confirmLogout) {
+        if (confirmLogout) { delay(4_000); confirmLogout = false }
+    }
+    LaunchedEffect(confirmClearDownloads) {
+        if (confirmClearDownloads) { delay(4_000); confirmClearDownloads = false }
+    }
+    LaunchedEffect(confirmClearHistory) {
+        if (confirmClearHistory) { delay(4_000); confirmClearHistory = false }
+    }
     Column(
         modifier = Modifier.fillMaxSize().statusBarsPadding()
             .padding(horizontal = XmlySpace.Page).imePadding()
@@ -1330,13 +1408,27 @@ fun MineScreen(
                     Text(it, style = XmlyType.Meta, color = XmlyColors.Accent,
                         lineHeight = 19.sp, modifier = Modifier.weight(1f))
                 } ?: Spacer(Modifier.weight(1f))
+                if (confirmLogout) {
+                    Text(
+                        "取消",
+                        style = XmlyType.Meta, fontWeight = FontWeight.Medium,
+                        color = XmlyColors.TextSecondary,
+                        modifier = Modifier.pressClickable(scale = 0.94f) {
+                            confirmLogout = false
+                        }.padding(horizontal = 8.dp, vertical = 6.dp),
+                    )
+                }
                 Text(
                     if (confirmLogout) "确认退出" else "退出登录",
                     style = XmlyType.Meta, fontWeight = FontWeight.Medium,
                     color = if (confirmLogout) XmlyColors.AccentDeep
                         else XmlyColors.TextSecondary,
                     modifier = Modifier.pressClickable(scale = 0.94f) {
-                        if (confirmLogout) onClearCookie() else confirmLogout = true
+                        if (confirmLogout) {
+                            // 执行前先复位：退出后重新登录不残留确认态
+                            confirmLogout = false
+                            onClearCookie()
+                        } else confirmLogout = true
                     }.padding(horizontal = 8.dp, vertical = 6.dp),
                 )
             }
@@ -1479,10 +1571,14 @@ fun MineScreen(
                 )
             }
             if (downloads.isNotEmpty() && onClearDownloads != null) {
+                if (confirmClearDownloads) {
+                    GlassPill("取消") { confirmClearDownloads = false }
+                    Spacer(Modifier.width(8.dp))
+                }
                 GlassPill(if (confirmClearDownloads) "确认清空" else "清空") {
                     if (confirmClearDownloads) {
-                        onClearDownloads()
                         confirmClearDownloads = false
+                        onClearDownloads()
                     } else confirmClearDownloads = true
                 }
             }
@@ -1533,6 +1629,15 @@ fun MineScreen(
             }
         }
 
+        // 云端行显示/起播断点要与本机合并结果一致：本机记录更新时
+        // 用本机断点，不能拿云端原始 breakSecond 把进度倒退。
+        val localByTrack = history.associateBy { it.track.id }
+        fun mergedCloudPosition(item: CloudHistoryItem): Long {
+            val local = localByTrack[item.track.id]
+            return if (local != null && local.updatedAtMs >= item.startedAtMs) {
+                local.positionMs
+            } else item.breakSecond * 1000L
+        }
         // 继续收听（v3）：最近一条云端/本机记录大卡 + 断点进度
         val cloudFirst = cloudHistory.firstOrNull()
         val localFirst = history.firstOrNull()
@@ -1547,18 +1652,19 @@ fun MineScreen(
             SectionTitle("继续收听", if (continueCloud != null) "云端同步" else "本机记录")
             Spacer(Modifier.height(12.dp))
             if (continueCloud != null) {
+                val continuePos = mergedCloudPosition(continueCloud)
                 ContinueCard(
                     title = continueCloud.track.title,
                     subtitle = "${continueCloud.group} · 上次听到 " +
-                        formatMs(continueCloud.breakSecond * 1000L) +
+                        formatMs(continuePos) +
                         if (continueCloud.track.durationSec > 0)
                             " / ${formatDuration(continueCloud.track.durationSec)}" else "",
                     coverUrl = continueCloud.coverUrl,
                     fraction = if (continueCloud.track.durationSec > 0)
-                        continueCloud.breakSecond.toFloat() / continueCloud.track.durationSec else 0f,
+                        continuePos / 1000f / continueCloud.track.durationSec else 0f,
                 ) {
                     onPlayTrack(continueCloud.track, continueCloud.albumTitle,
-                        continueCloud.coverUrl, continueCloud.breakSecond * 1000L)
+                        continueCloud.coverUrl, continuePos)
                 }
             } else if (continueLocal != null) {
                 ContinueCard(
@@ -1605,7 +1711,7 @@ fun MineScreen(
                             Modifier.width(84.dp)
                                 .pressClickable(scale = 0.96f) {
                                     onPlayTrack(item.track, item.albumTitle, item.coverUrl,
-                                        item.breakSecond * 1000L)
+                                        mergedCloudPosition(item))
                                 }
                         ) {
                             CoverImage(item.coverUrl, Modifier.size(84.dp), corner = 18.dp)
@@ -1630,12 +1736,12 @@ fun MineScreen(
                         TrackMiniRow(
                             item.track.title,
                             item.albumTitle +
-                                if (item.breakSecond > 5)
-                                    " · 上次听到 ${formatMs(item.breakSecond * 1000L)}" else "",
+                                if (mergedCloudPosition(item) > 5_000)
+                                    " · 上次听到 ${formatMs(mergedCloudPosition(item))}" else "",
                             item.coverUrl,
                         ) {
                             onPlayTrack(item.track, item.albumTitle, item.coverUrl,
-                                item.breakSecond * 1000L)
+                                mergedCloudPosition(item))
                         }
                         Spacer(Modifier.height(10.dp))
                     }
@@ -1781,10 +1887,14 @@ fun MineScreen(
                     )
                     Spacer(Modifier.width(6.dp))
                 }
+                if (confirmClearHistory) {
+                    GlassPill("取消") { confirmClearHistory = false }
+                    Spacer(Modifier.width(8.dp))
+                }
                 GlassPill(if (confirmClearHistory) "确认清空" else "清空") {
                     if (confirmClearHistory) {
-                        onClearHistory()
                         confirmClearHistory = false
+                        onClearHistory()
                     } else confirmClearHistory = true
                 }
             }
@@ -2089,7 +2199,8 @@ fun CommentsScreen(
                 Spacer(Modifier.height(12.dp))
             }
         }
-        LazyColumn(
+        // 空/加载/失败状态上面已有文案，不再挂一张满高空白白卡
+        if (comments.isNotEmpty() || canLoadMore) LazyColumn(
             Modifier.fillMaxSize()
                 .shadow(6.dp, RoundedCornerShape(XmlyRadius.Card), clip = false,
                     ambientColor = XmlyColors.Shadow.copy(alpha = 0.05f),
@@ -2108,9 +2219,12 @@ fun CommentsScreen(
                         Spacer(Modifier.width(11.dp))
                         Column(Modifier.weight(1f)) {
                             Row(verticalAlignment = Alignment.CenterVertically) {
+                                // 作者名 weight(fill=false)：长名省略让位，
+                                // 「优质」徽章不被挤出/压扁；短名徽章紧跟。
                                 Text(comment.author, style = XmlyType.BodyRegular,
                                     fontWeight = FontWeight.SemiBold, color = XmlyColors.TextPrimary,
-                                    maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    maxLines = 1, overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f, fill = false))
                                 if (comment.isHighQuality) {
                                     Spacer(Modifier.width(7.dp))
                                     MetaChip("优质", accent = true)

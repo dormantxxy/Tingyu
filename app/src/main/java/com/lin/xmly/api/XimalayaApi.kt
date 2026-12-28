@@ -43,7 +43,11 @@ class XimalayaApi(
         { com.lin.xmly.data.AudioQuality.HIGH },
 ) {
 
-    suspend fun searchAlbums(keyword: String, page: Int = 1, rows: Int = 30): List<Album> {
+    suspend fun searchAlbums(keyword: String, page: Int = 1, rows: Int = 30): List<Album> =
+        searchAlbumsPage(keyword, page, rows).items
+
+    /** 搜索一页 + 分页信息（total 取响应 numFound/totalCount，缺失按原始条数满页判）。 */
+    suspend fun searchAlbumsPage(keyword: String, page: Int = 1, rows: Int = 30): AlbumPage {
         val kw = URLEncoder.encode(keyword.trim(), "UTF-8")
         val json = getJson(
             "$BASE/revision/search?core=album&kw=$kw&page=$page&rows=$rows" +
@@ -55,11 +59,12 @@ class XimalayaApi(
         if (data?.optString("reason") == "risk invalid") {
             throw ApiException("搜索被平台风控拦住了。先扫码登录，或稍后再试", 429)
         }
-        val docs = data?.optJSONObject("result")?.optJSONObject("response")?.optJSONArray("docs")
+        val response = data?.optJSONObject("result")?.optJSONObject("response")
+        val docs = response?.optJSONArray("docs")
             ?: data?.optJSONObject("album")?.optJSONArray("docs")
             ?: data?.optJSONArray("docs")
             ?: throw ApiException("搜索结果异常，平台接口可能已变更。稍后再试")
-        return buildList {
+        val albums = buildList {
             for (i in 0 until docs.length()) {
                 val o = docs.optJSONObject(i) ?: continue
                 add(
@@ -71,12 +76,17 @@ class XimalayaApi(
                         intro = stripHtml(firstNonBlank(o, "intro", "shortIntro").orEmpty()),
                         playCount = o.optLong("play", o.optLong("playCount")),
                         trackCount = o.optInt("tracks", o.optInt("trackCount")),
-                        isPaid = o.optBoolean("is_paid", o.optBoolean("isPaid", false)),
+                        isPaid = firstBooleanLenient(o, false, "is_paid", "isPaid"),
                         anchorUid = o.optLong("uid", o.optLong("anchorId")),
                     )
                 )
             }
         }.filter { it.id > 0 && it.title.isNotBlank() }
+        val (hasMore, total) = pagingInfo(
+            rawCount = docs.length(), page = page, pageSize = rows,
+            containers = listOf(response, data?.optJSONObject("result"), data),
+        )
+        return AlbumPage(albums, hasMore, total, docs.length(), page, rows)
     }
 
     // ---- 首页真推荐流 / 真分类（2026-12-26 实测匿名可通）----
@@ -85,15 +95,21 @@ class XimalayaApi(
     // category/v2/albums（sort=1 官网默认排序）。
 
     /** 猜你喜欢推荐流。登录后带 Cookie，服务端按账号历史个性化。 */
-    suspend fun recommendedAlbums(page: Int = 1, pageSize: Int = 30): List<Album> {
+    suspend fun recommendedAlbums(page: Int = 1, pageSize: Int = 30): List<Album> =
+        recommendedAlbumsPage(page, pageSize).items
+
+    /** 推荐流一页 + 分页信息（响应带 hasMore/total 时用之，缺失按原始条数满页判）。 */
+    suspend fun recommendedAlbumsPage(page: Int = 1, pageSize: Int = 30): AlbumPage {
         val json = getJson(
             "$BASE/revision/explore/guessYouLike?page=$page&pageSize=$pageSize",
             referer = "$BASE/",
         )
         checkRet(json, "加载推荐")
-        val arr = json.optJSONObject("data")?.optJSONArray("recommendInfoList")
+        val data = json.optJSONObject("data")
+        val arr = data?.optJSONArray("recommendInfoList")
             ?: throw ApiException("推荐加载异常，平台接口可能已变更。稍后再试")
-        return parseExploreAlbums(arr)
+        val (hasMore, total) = pagingInfo(arr.length(), page, pageSize, listOf(data))
+        return AlbumPage(parseExploreAlbums(arr), hasMore, total, arr.length(), page, pageSize)
     }
 
     /** 官网首页分类推荐卡（getRecommend）：guessYouLike 空/失败时的真数据兜底。 */
@@ -125,22 +141,32 @@ class XimalayaApi(
         page: Int = 1,
         pageSize: Int = 30,
         sort: Int = 1,
-    ): List<Album> {
+    ): List<Album> = categoryAlbumsPage(categoryId, page, pageSize, sort).items
+
+    /** 分类专辑一页 + 分页信息（响应带 hasMore/total 时用之，缺失按原始条数满页判）。 */
+    suspend fun categoryAlbumsPage(
+        categoryId: Long,
+        page: Int = 1,
+        pageSize: Int = 30,
+        sort: Int = 1,
+    ): AlbumPage {
         val json = getJson(
             "$BASE/revision/category/v2/albums?pageNum=$page&pageSize=$pageSize" +
                 "&sort=$sort&categoryId=$categoryId",
             referer = "$BASE/category/",
         )
         checkRet(json, "加载分类专辑")
-        val arr = json.optJSONObject("data")?.optJSONArray("albums")
+        val data = json.optJSONObject("data")
+        val arr = data?.optJSONArray("albums")
             ?: throw ApiException("分类专辑加载异常，平台接口可能已变更。稍后再试")
-        return parseExploreAlbums(arr)
+        val (hasMore, total) = pagingInfo(arr.length(), page, pageSize, listOf(data))
+        return AlbumPage(parseExploreAlbums(arr), hasMore, total, arr.length(), page, pageSize)
     }
 
     internal fun parseCategories(arr: JSONArray): List<Category> = buildList {
         for (i in 0 until arr.length()) {
             val o = arr.optJSONObject(i) ?: continue
-            if (!o.optBoolean("isDisplay", true)) continue
+            if (!optBooleanLenient(o, "isDisplay", true)) continue
             val title = cleanText(o.optString("title"))
             val id = o.optLong("id")
             if (id <= 0 || title.isBlank()) continue
@@ -152,7 +178,7 @@ class XimalayaApi(
     internal fun parseExploreAlbums(arr: JSONArray): List<Album> = buildList {
         for (i in 0 until arr.length()) {
             val o = arr.optJSONObject(i) ?: continue
-            if (o.optBoolean("isDeleted", false)) continue
+            if (optBooleanLenient(o, "isDeleted", false)) continue
             add(
                 Album(
                     id = o.optLong("albumId", o.optLong("id")),
@@ -162,7 +188,7 @@ class XimalayaApi(
                     intro = stripHtml(o.optString("intro")),
                     playCount = o.optLong("albumPlayCount", o.optLong("playCount")),
                     trackCount = o.optInt("albumTrackCount", o.optInt("trackCount")),
-                    isPaid = o.optBoolean("isPaid", false),
+                    isPaid = optBooleanLenient(o, "isPaid", false),
                     anchorUid = o.optLong("anchorId"),
                 )
             )
@@ -183,17 +209,24 @@ class XimalayaApi(
             intro = stripHtml(main.optString("shortIntro").ifBlank { main.optString("richIntro") }),
             playCount = main.optLong("playCount"),
             trackCount = main.optInt("trackCount"),
-            isPaid = main.optBoolean("isPaid", false),
+            isPaid = optBooleanLenient(main, "isPaid", false),
             anchorUid = anchor?.optLong("anchorId", anchor.optLong("uid")) ?: 0,
         )
     }
 
-    suspend fun albumTracks(
+    /**
+     * 专辑曲目分页。2026-12-28 实测：size 传 100 服务端也只回 30 集，
+     * data.pageSize=30 且自带 hasMore。旧版按「满 100 集才有下一页」
+     * 判断，hasMore 永远为假——专辑页只显示前 30 集、队列播到第 30 集
+     * 下一曲必断、历史里第 30 集之后补队列必失败（lin 真机反馈
+     * 「有些书无法下一曲」）。必须用服务端 hasMore，缺失时按 30 兜底。
+     */
+    suspend fun albumTracksPage(
         albumId: Long,
         page: Int = 1,
-        pageSize: Int = 100,
+        pageSize: Int = ALBUM_TRACK_PAGE_SIZE,
         sortAsc: Boolean = true,
-    ): List<Track> {
+    ): AlbumTracksPage {
         val sort = if (sortAsc) 0 else 1
         val json = getJson(
             "$BASE/revision/play/v1/show?id=$albumId&num=$page&sort=$sort&size=$pageSize&ptype=0",
@@ -201,10 +234,27 @@ class XimalayaApi(
             signed = true,
         )
         checkRet(json, "加载曲目")
-        val arr = json.optJSONObject("data")?.optJSONArray("tracksAudioPlay")
+        val data = json.optJSONObject("data")
+        val arr = data?.optJSONArray("tracksAudioPlay")
             ?: throw ApiException("曲目列表异常，平台接口可能已变更。稍后再试")
-        return parseShowTracks(arr, albumId)
+        val tracks = parseShowTracks(arr, albumId)
+        val serverPageSize = data.optInt("pageSize").takeIf { it > 0 }
+            ?: ALBUM_TRACK_PAGE_SIZE
+        // hasMore 缺失时按原始条数满页判：过滤掉的无标题/下架集
+        // 不能让分页提前判到底（与账号同步同一教训）。
+        val (hasMore, _) = pagingInfo(
+            rawCount = arr.length(), page = page, pageSize = serverPageSize,
+            containers = listOf(data),
+        )
+        return AlbumTracksPage(tracks, hasMore, serverPageSize)
     }
+
+    suspend fun albumTracks(
+        albumId: Long,
+        page: Int = 1,
+        pageSize: Int = ALBUM_TRACK_PAGE_SIZE,
+        sortAsc: Boolean = true,
+    ): List<Track> = albumTracksPage(albumId, page, pageSize, sortAsc).tracks
 
     suspend fun resolvePlayUrl(track: Track): String {
         // 列表自带 src 码率未知，不能抢在音质挑选前面（省流量档会被绕过）；
@@ -233,14 +283,21 @@ class XimalayaApi(
                     listOf("play_path_32", "play_path_64", "play_path")
                 else -> listOf("play_path_64", "play_path_32", "play_path")
             }
-                .firstNotNullOfOrNull { key -> json.optString(key).takeIf { isPlainAudioUrl(it) } }
+                // m 站兜底同样要查试听标记：付费集 m 站可能只给
+                // _preview_ 片段，拿它当正片播 30 秒就断、还掩盖无权限原因。
+                .firstNotNullOfOrNull { key ->
+                    json.optString(key).trim()
+                        .takeIf { isPlainAudioUrl(it) && !isPreviewUrl(it) }
+                }
         } catch (e: CancellationException) {
             throw e
         } catch (_: Exception) {
             null
         }?.let { return it }
 
-        track.playUrl?.takeIf { isPlainAudioUrl(it) }?.let { return it }
+        track.playUrl?.trim()
+            ?.takeIf { isPlainAudioUrl(it) && !isPreviewUrl(it) }
+            ?.let { return it }
         throw baseInfoError
     }
 
@@ -269,27 +326,20 @@ class XimalayaApi(
         val items = buildList {
             for (i in 0 until list.length()) list.optJSONObject(i)?.let { add(it) }
         }
-        // 按 type 里的数字码率排序（M4A_128/MP3_64…），未知新类型
-        // 也能按码率落位，不再一律排到 24k 后面选错档。
-        fun bitrate(item: JSONObject): Int =
-            Regex("(\\d+)").find(item.optString("type"))?.groupValues?.get(1)?.toIntOrNull() ?: 0
-        val sorted = when (qualityProvider()) {
-            com.lin.xmly.data.AudioQuality.HIGH ->
-                items.sortedByDescending { bitrate(it) }
-            com.lin.xmly.data.AudioQuality.DATA_SAVER ->
-                items.sortedBy { bitrate(it) }
-            com.lin.xmly.data.AudioQuality.STANDARD ->
-                items.sortedBy { kotlin.math.abs(bitrate(it) - 64) }
-        }
+        // 按 type 里的数字码率排序（M4A_128/MP3_64…）；type 里没有
+        // 数字的未知码率一律排最后——旧版当 0 处理，省流量档会把
+        // 未知（可能最高）码率当最低档先选。
+        val sorted = sortByQuality(items, qualityProvider()) { bitrateOf(it.optString("type")) }
         var sawPreview = false
         for (item in sorted) {
-            val raw = item.optString("url")
+            val raw = item.optString("url").trim()
             val plain = if (isPlainAudioUrl(raw)) raw else decryptPlayUrl(raw)
             if (plain == null || !isPlainAudioUrl(plain)) continue
-            if (plain.contains("_preview_")) { sawPreview = true; continue }
+            if (isPreviewUrl(plain)) { sawPreview = true; continue }
             return plain
         }
-        if (sawPreview || !info.optBoolean("isAuthorized", false)) {
+        // isAuthorized 字段缺失时不臆断无权限，走下面的解密失败提示。
+        if (sawPreview || optBooleanLenientOrNull(info, "isAuthorized") == false) {
             throw ApiException(
                 if (cookieProvider().isNullOrBlank()) {
                     "这一集是付费/VIP 内容，先去「我的」扫码登录再试"
@@ -302,24 +352,184 @@ class XimalayaApi(
         throw ApiException("播放地址解密失败，平台接口可能已变更。稍后再试")
     }
 
-    private fun isPlainAudioUrl(u: String?): Boolean {
-        val s = u?.trim().orEmpty()
-        if (!s.startsWith("http://") && !s.startsWith("https://")) return false
-        val path = s.substringBefore('?').lowercase()
-        return path.endsWith(".m4a") || path.endsWith(".mp3") ||
-            path.endsWith(".aac") || path.contains("xmcdn.com/")
-    }
-
     companion object {
         const val RET_PREVIEW_ONLY = -1001
+
+        /** 专辑曲目接口服务端每页上限（2026-12-28 实测 size=100 只回 30）。 */
+        const val ALBUM_TRACK_PAGE_SIZE = 30
 
         /**
          * 网页播放器对 playUrlList[].url 的解密：Base64url 密文 +
          * AES-128-ECB/PKCS7，密钥为网页端公开常量。只解服务端已按
          * 账号权限下发的地址，不改变授权结果。
          */
+        /** 试听片段标记：所有播放地址来源（baseInfo/m 站/列表 src）统一查。 */
+        internal fun isPreviewUrl(u: String?): Boolean =
+            u?.contains("_preview_", ignoreCase = true) == true
+
+        /**
+         * 明文音频地址判据。旧版只认 .m4a/.mp3/.aac 与 xmcdn 域名，
+         * 合法的 https CDN 地址（.ogg/.opus/.flac、无扩展名带签名
+         * 参数）会被误杀、只能走解密路径甚至直接播不了。放宽为：
+         * 已知音频扩展名 / xmcdn 域名 / https 且带签名类参数 /
+         * https 且路径含 audio 段；明显的网页/图片/数据扩展名仍拒。
+         */
+        internal fun isPlainAudioUrl(u: String?): Boolean {
+            val s = u?.trim().orEmpty()
+            if (s.isEmpty() || s.any { it.isWhitespace() }) return false
+            val uri = runCatching { java.net.URI(s) }.getOrNull() ?: return false
+            val scheme = uri.scheme?.lowercase()
+            if (scheme != "http" && scheme != "https") return false
+            val host = uri.host?.lowercase() ?: return false
+            if (!host.contains('.')) return false
+            val path = uri.path?.lowercase().orEmpty()
+            if (path.isEmpty() || path == "/") return false
+            val ext = path.substringAfterLast('.', "")
+            if (ext in NON_AUDIO_EXTENSIONS) return false
+            if (ext in AUDIO_EXTENSIONS) return true
+            if (host == "xmcdn.com" || host.endsWith(".xmcdn.com")) return true
+            if (scheme != "https") return false
+            val query = uri.query?.lowercase().orEmpty()
+            if (query.split('&').any {
+                    it.substringBefore('=') in SIGNED_QUERY_KEYS
+                }
+            ) return true
+            return path.split('/').any { it == "audio" || it.startsWith("audio-") }
+        }
+
+        private val AUDIO_EXTENSIONS =
+            setOf("m4a", "mp3", "aac", "ogg", "oga", "opus", "flac", "wav", "m4s", "mp4")
+        private val NON_AUDIO_EXTENSIONS = setOf(
+            "html", "htm", "json", "xml", "txt", "jpg", "jpeg", "png",
+            "gif", "webp", "svg", "css", "js",
+        )
+        private val SIGNED_QUERY_KEYS = setOf(
+            "sign", "signature", "token", "auth_key", "authkey",
+            "expires", "expire", "key-pair-id", "policy",
+        )
+
+        /**
+         * type 里的码率数字（M4A_128→128、MP3_32→32）；未知返回 null。
+         * 不能取第一个数字：MP3 的 3、M4A 的 4 是格式名不是码率，
+         * 旧版按它排序等于按格式名乱排。
+         */
+        internal fun bitrateOf(type: String?): Int? {
+            val t = type?.trim().orEmpty()
+            val raw = Regex("[_\\-](\\d+)").find(t)?.groupValues?.get(1)
+                ?: Regex("^(\\d+)$").find(t)?.groupValues?.get(1)
+                ?: Regex("(\\d+)\\s*(?:k|kbps)$", RegexOption.IGNORE_CASE)
+                    .find(t)?.groupValues?.get(1)
+            return raw?.toIntOrNull()?.takeIf { it > 0 }
+        }
+
+        /** 按音质档排序，未知码率（null）永远排最后，三档都一样。 */
+        internal fun <T> sortByQuality(
+            items: List<T>,
+            quality: com.lin.xmly.data.AudioQuality,
+            bitrate: (T) -> Int?,
+        ): List<T> {
+            val known = items.filter { bitrate(it) != null }
+            val unknown = items.filter { bitrate(it) == null }
+            val sortedKnown = when (quality) {
+                com.lin.xmly.data.AudioQuality.HIGH ->
+                    known.sortedByDescending { bitrate(it) }
+                com.lin.xmly.data.AudioQuality.DATA_SAVER ->
+                    known.sortedBy { bitrate(it) }
+                com.lin.xmly.data.AudioQuality.STANDARD ->
+                    known.sortedBy { kotlin.math.abs((bitrate(it) ?: 64) - 64) }
+            }
+            return sortedKnown + unknown
+        }
+
+        /**
+         * 布尔字段宽容解析：服务端偶尔下发 1/0、"true"/"false" 字符串，
+         * optBoolean 对这些一律回默认值，isPaid/hasMore/isAuthorized
+         * 判错的后果是付费集当免费、分页提前到底。无法识别返回 null。
+         */
+        internal fun optBooleanLenientOrNull(o: JSONObject?, key: String): Boolean? {
+            if (o == null || !o.has(key) || o.isNull(key)) return null
+            return when (val v = o.opt(key)) {
+                null -> null
+                is Boolean -> v
+                is Number -> v.toDouble() != 0.0
+                is String -> when (v.trim().lowercase()) {
+                    "true", "1", "yes", "y" -> true
+                    "false", "0", "no", "n" -> false
+                    else -> null
+                }
+                else -> null
+            }
+        }
+
+        internal fun optBooleanLenient(o: JSONObject?, key: String, default: Boolean): Boolean =
+            optBooleanLenientOrNull(o, key) ?: default
+
+        /** 按序取第一个能识别的布尔字段（如 is_paid 优先于 isPaid）。 */
+        internal fun firstBooleanLenient(
+            o: JSONObject?,
+            default: Boolean,
+            vararg keys: String,
+        ): Boolean = keys.firstNotNullOfOrNull { optBooleanLenientOrNull(o, it) } ?: default
+
+        /** 整数宽容解析：数字或数字字符串；缺失/无法识别/负数返回 null。 */
+        internal fun optIntOrNull(o: JSONObject?, vararg keys: String): Int? {
+            if (o == null) return null
+            for (key in keys) {
+                if (!o.has(key) || o.isNull(key)) continue
+                val v = when (val raw = o.opt(key)) {
+                    null -> null
+                    is Number -> raw.toInt()
+                    is String -> raw.trim().toIntOrNull()
+                    else -> null
+                }
+                if (v != null && v >= 0) return v
+            }
+            return null
+        }
+
+        /**
+         * 分页判据（纯函数）：服务端 hasMore 优先，其次 total，
+         * 都没有才按原始条数是否满页。rawCount 是过滤前的条数——
+         * 用过滤后条数判会在一页里有下架/无标题条目时提前停同步。
+         * 返回 (hasMore, total)。
+         */
+        internal fun pageHasMore(
+            rawCount: Int,
+            page: Int,
+            pageSize: Int,
+            serverHasMore: Boolean? = null,
+            total: Int? = null,
+        ): Boolean {
+            if (rawCount <= 0) return false
+            if (serverHasMore != null) return serverHasMore
+            if (total != null) return page.coerceAtLeast(1) * pageSize.coerceAtLeast(1) < total
+            return pageSize > 0 && rawCount >= pageSize
+        }
+
+        /** 从若干容器对象里按序找 hasMore/total，再套 pageHasMore。 */
+        internal fun pagingInfo(
+            rawCount: Int,
+            page: Int,
+            pageSize: Int,
+            containers: List<JSONObject?>,
+        ): Pair<Boolean, Int?> {
+            val serverHasMore = containers.firstNotNullOfOrNull { c ->
+                optBooleanLenientOrNull(c, "hasMore")
+                    ?: optBooleanLenientOrNull(c, "has_more")
+                    ?: optBooleanLenientOrNull(c, "isHasMore")
+            }
+            val total = containers.firstNotNullOfOrNull { c ->
+                optIntOrNull(
+                    c, "totalCount", "total", "numFound", "totalNum", "totalSize",
+                )
+            }
+            return pageHasMore(rawCount, page, pageSize, serverHasMore, total) to total
+        }
+
         internal fun decryptPlayUrl(ciphertext: String): String? = runCatching {
-            val raw = Base64.decode(ciphertext.trim(), Base64.URL_SAFE)
+            // 密文可能被换行/空格折行粘贴或下发，解码前剥掉全部空白。
+            val cleaned = ciphertext.filterNot { it.isWhitespace() }
+            val raw = Base64.decode(cleaned, Base64.URL_SAFE)
             val key = ByteArray(PLAY_URL_KEY_HEX.length / 2) { i ->
                 PLAY_URL_KEY_HEX.substring(i * 2, i * 2 + 2).toInt(16).toByte()
             }
@@ -414,34 +624,89 @@ class XimalayaApi(
         return cookies.entries.joinToString("; ") { "${it.key}=${it.value}" }
     }
 
-    suspend fun currentUser(cookieOverride: String? = null): UserProfile? {
+    /**
+     * 当前账号三态版：401 / isNeedLogin / 无 Cookie = 未登录；
+     * 空 data、uid 不合法、ret 异常、网络失败 = Error。
+     * 界面据此决定「清登录态重新扫码」还是「同步失败稍后重试」，
+     * 不能再把两者都当未登录。
+     */
+    suspend fun currentUserResult(cookieOverride: String? = null): CurrentUserResult {
         val cookie = cookieOverride ?: cookieProvider()
-        if (cookie.isNullOrBlank()) return null
-        val json = getJson("$BASE/revision/main/getCurrentUser", referer = "$BASE/", cookieOverride = cookie)
-        if (json.optInt("ret", 0) == 401) return null
-        checkRet(json, "同步账号")
-        val d = json.optJSONObject("data") ?: return null
+        if (cookie.isNullOrBlank()) return CurrentUserResult.NotLoggedIn
+        val json = try {
+            getJson("$BASE/revision/main/getCurrentUser", referer = "$BASE/", cookieOverride = cookie)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: ApiException) {
+            return if (e.ret == 401) CurrentUserResult.NotLoggedIn
+            else CurrentUserResult.Error(e.message ?: "同步账号失败，请稍后重试", e.ret)
+        }
+        return parseCurrentUser(json)
+    }
+
+    /** getCurrentUser 响应解析（纯逻辑，单测覆盖三态）。 */
+    internal fun parseCurrentUser(json: JSONObject): CurrentUserResult {
+        val data = json.optJSONObject("data")
+        val needLogin = optBooleanLenient(json, "isNeedLogin", false) ||
+            optBooleanLenient(data, "isNeedLogin", false)
+        if (needLogin) return CurrentUserResult.NotLoggedIn
+        if (!json.has("ret")) {
+            return CurrentUserResult.Error("同步账号异常，平台接口可能已变更。稍后再试")
+        }
+        val ret = json.optInt("ret", -1)
+        if (ret == 401) return CurrentUserResult.NotLoggedIn
+        if (ret != 200) {
+            val msg = json.optString("msg")
+            if (msg.contains("未登录") || msg.contains("need login", true)) {
+                return CurrentUserResult.NotLoggedIn
+            }
+            val e = humanError(ret, msg, "同步账号")
+            return CurrentUserResult.Error(e.message ?: "同步账号失败，请稍后重试", ret)
+        }
+        val d = data ?: return CurrentUserResult.Error("同步账号异常：账号信息为空，稍后再试", malformed = true)
         val uid = d.optLong("uid")
-        if (uid <= 0) return null
-        return UserProfile(
-            uid = uid,
-            nickname = d.optString("nickname").ifBlank { "喜马拉雅用户" },
-            avatarUrl = fixUrl(firstNonBlank(d, "avatar", "avatarUrl", "headPic", "coverPath", "largeLogo")),
-            isVip = d.optBoolean("isVip", false),
-            vipExpireTime = d.optLong("vipExpireTime"),
+        if (uid <= 0) {
+            return CurrentUserResult.Error("同步账号异常：账号信息不完整，稍后再试", malformed = true)
+        }
+        return CurrentUserResult.LoggedIn(
+            UserProfile(
+                uid = uid,
+                nickname = d.optString("nickname").ifBlank { "喜马拉雅用户" },
+                avatarUrl = fixUrl(firstNonBlank(d, "avatar", "avatarUrl", "headPic", "coverPath", "largeLogo")),
+                isVip = optBooleanLenient(d, "isVip", false),
+                vipExpireTime = d.optLong("vipExpireTime"),
+            )
         )
     }
 
-    suspend fun mySubscriptions(page: Int = 1, pageSize: Int = 50): List<Album> {
+    /**
+     * 旧签名兼容：已登录给资料，未登录给 null；服务端/网络异常仍抛
+     * ApiException（与旧行为一致），空 data/uid 不合法仍给 null。
+     * 新代码请用 currentUserResult() 区分未登录与异常。
+     */
+    suspend fun currentUser(cookieOverride: String? = null): UserProfile? =
+        when (val result = currentUserResult(cookieOverride)) {
+            is CurrentUserResult.LoggedIn -> result.profile
+            CurrentUserResult.NotLoggedIn -> null
+            is CurrentUserResult.Error ->
+                if (result.malformed) null
+                else throw ApiException(result.message, result.ret)
+        }
+
+    suspend fun mySubscriptions(page: Int = 1, pageSize: Int = 50): List<Album> =
+        mySubscriptionsPage(page, pageSize).items
+
+    suspend fun mySubscriptionsPage(page: Int = 1, pageSize: Int = 50): AlbumPage {
         requireCookie("查看订阅")
         val json = getJson(
             "$BASE/revision/my/getSubscriptionSynthesize?pageNum=$page&pageSize=$pageSize",
             referer = "$BASE/my/subscribed",
         )
         checkRet(json, "同步订阅")
-        val arr = json.optJSONObject("data")?.optJSONArray("albumsInfo")
+        val data = json.optJSONObject("data")
+        val arr = data?.optJSONArray("albumsInfo")
             ?: throw ApiException("订阅同步异常，平台接口可能已变更。稍后再试")
-        return buildList {
+        val albums = buildList {
             for (i in 0 until arr.length()) {
                 val o = arr.optJSONObject(i) ?: continue
                 val anchor = o.optJSONObject("anchor")
@@ -455,36 +720,44 @@ class XimalayaApi(
                         intro = stripHtml(firstNonBlank(o, "description", "subTitle").orEmpty()),
                         playCount = o.optLong("playCount"),
                         trackCount = o.optInt("trackCount"),
-                        isPaid = o.optBoolean("isPaid", false),
+                        isPaid = optBooleanLenient(o, "isPaid", false),
                         anchorUid = anchor?.optLong("anchorUid") ?: 0,
                         lastTrackTitle = o.optString("lastUptrackTitle").ifBlank { null },
                     )
                 )
             }
         }.filter { it.id > 0 && it.title.isNotBlank() }
+        // 判到底用原始条数/服务端 hasMore/total，不用过滤后条数：
+        // 一页里混着下架专辑时过滤后不足 50，旧版会提前停同步。
+        val (hasMore, total) = pagingInfo(arr.length(), page, pageSize, listOf(data))
+        return AlbumPage(albums, hasMore, total, arr.length(), page, pageSize)
     }
 
-    /** 订阅全量：接口分页 50/页，超过 50 本也要同步全（上限 10 页防异常）。 */
+    /** 订阅全量：按分页信息翻到底（上限 10 页防异常）。 */
     suspend fun myAllSubscriptions(): List<Album> {
         val all = mutableListOf<Album>()
         for (page in 1..10) {
-            val batch = mySubscriptions(page = page)
-            all += batch
-            if (batch.size < 50) break
+            val result = mySubscriptionsPage(page = page)
+            all += result.items
+            if (!result.hasMore) break
         }
         return all.distinctBy { it.id }
     }
 
-    suspend fun myLikedTracks(page: Int = 1, pageSize: Int = 50): List<Track> {
+    suspend fun myLikedTracks(page: Int = 1, pageSize: Int = 50): List<Track> =
+        myLikedTracksPage(page, pageSize).items
+
+    suspend fun myLikedTracksPage(page: Int = 1, pageSize: Int = 50): TrackPage {
         requireCookie("查看喜欢")
         val json = getJson(
             "$BASE/revision/my/getLikeTracks?pageNum=$page&pageSize=$pageSize",
             referer = "$BASE/my/like",
         )
         checkRet(json, "同步喜欢")
-        val arr = json.optJSONObject("data")?.optJSONArray("tracksList")
+        val data = json.optJSONObject("data")
+        val arr = data?.optJSONArray("tracksList")
             ?: throw ApiException("喜欢同步异常，平台接口可能已变更。稍后再试")
-        return buildList {
+        val tracks = buildList {
             for (i in 0 until arr.length()) {
                 val o = arr.optJSONObject(i) ?: continue
                 val albumId = o.optLong("albumId").takeIf { it > 0 }
@@ -497,7 +770,7 @@ class XimalayaApi(
                         title = cleanText(firstNonBlank(o, "trackTitle", "title").orEmpty()),
                         durationSec = o.optInt("length", o.optInt("trackLength")),
                         playCount = o.optLong("trackPlayCount", o.optLong("playCount")),
-                        isPaid = o.optBoolean("isPaid", false),
+                        isPaid = optBooleanLenient(o, "isPaid", false),
                         coverUrl = extractCoverUrl(o),
                         albumTitle = o.optString("albumName").ifBlank { null },
                         anchorName = o.optString("anchorName").ifBlank { null },
@@ -505,14 +778,16 @@ class XimalayaApi(
                 )
             }
         }.filter { it.id > 0 && it.title.isNotBlank() }
+        val (hasMore, total) = pagingInfo(arr.length(), page, pageSize, listOf(data))
+        return TrackPage(tracks, hasMore, total, arr.length(), page, pageSize)
     }
 
     suspend fun myAllLikedTracks(): List<Track> {
         val all = mutableListOf<Track>()
         for (page in 1..10) {
-            val batch = myLikedTracks(page = page)
-            all += batch
-            if (batch.size < 50) break
+            val result = myLikedTracksPage(page = page)
+            all += result.items
+            if (!result.hasMore) break
         }
         return all.distinctBy { it.id }
     }
@@ -521,14 +796,17 @@ class XimalayaApi(
      * 账号云端收听历史：官方 App 听过的记录在这里读到（只读）。
      * 返回按 今天→昨天→更早、组内最新在前；同一集多次收听只留最新一条。
      */
-    suspend fun myCloudHistory(page: Int = 1, pageSize: Int = 30): List<CloudHistoryItem> {
+    suspend fun myCloudHistory(page: Int = 1, pageSize: Int = 30): List<CloudHistoryItem> =
+        myCloudHistoryPage(page, pageSize).items
+
+    suspend fun myCloudHistoryPage(page: Int = 1, pageSize: Int = 30): CloudHistoryPage {
         requireCookie("查看收听历史")
         val json = getJson(
             "$BASE/revision/track/history/listen?includeChannel=false&includeRadio=false" +
                 "&pageNum=$page&pageSize=$pageSize",
             referer = "$BASE/my/history",
         )
-        if (json.optBoolean("isNeedLogin", false)) {
+        if (optBooleanLenient(json, "isNeedLogin", false)) {
             throw ApiException("登录已失效。去「我的」重新扫码登录", 401)
         }
         checkRet(json, "同步收听历史")
@@ -538,16 +816,19 @@ class XimalayaApi(
         if (groups.none { data.has(it.first) }) {
             throw ApiException("云端历史异常，平台接口可能已变更。稍后再试")
         }
+        // 原始条数 = 三组之和（过滤/去重前），判到底不能用过滤后条数：
+        // 一页里有已删/视频/重复集时过滤后不足 30，旧版会提前停。
+        val rawCount = groups.sumOf { data.optJSONArray(it.first)?.length() ?: 0 }
         val seen = mutableSetOf<Long>()
-        return buildList {
+        val items = buildList {
             for ((key, label) in groups) {
                 val arr = data.optJSONArray(key) ?: continue
                 val rows = buildList {
                     for (i in 0 until arr.length()) arr.optJSONObject(i)?.let { add(it) }
                 }.sortedByDescending { it.optLong("startedAt") }
                 for (o in rows) {
-                    if (o.optBoolean("isDeleted", false)) continue
-                    if (o.optBoolean("childIsVideo", false)) continue
+                    if (optBooleanLenient(o, "isDeleted", false)) continue
+                    if (optBooleanLenient(o, "childIsVideo", false)) continue
                     if (o.has("type") && o.optInt("type") != 1) continue
                     val trackId = o.optLong("childId")
                     if (trackId <= 0 || !seen.add(trackId)) continue
@@ -561,7 +842,7 @@ class XimalayaApi(
                                 title = cleanText(o.optString("childTitle")),
                                 durationSec = o.optInt("length"),
                                 playCount = 0,
-                                isPaid = o.optBoolean("isPaid", false),
+                                isPaid = optBooleanLenient(o, "isPaid", false),
                                 coverUrl = cover,
                                 albumTitle = albumTitle.ifBlank { null },
                                 anchorName = o.optString("userName").ifBlank { null },
@@ -576,6 +857,8 @@ class XimalayaApi(
                 }
             }
         }.filter { it.track.title.isNotBlank() }
+        val (hasMore, total) = pagingInfo(rawCount, page, pageSize, listOf(data, json))
+        return CloudHistoryPage(items, hasMore, total, rawCount, page, pageSize)
     }
 
     /** startedAt 可能是秒也可能是毫秒；不归一化的话与本机
@@ -590,9 +873,9 @@ class XimalayaApi(
     suspend fun myAllCloudHistory(): List<CloudHistoryItem> {
         val all = mutableListOf<CloudHistoryItem>()
         for (page in 1..3) {
-            val batch = myCloudHistory(page = page)
-            all += batch
-            if (batch.size < 30) break
+            val result = myCloudHistoryPage(page = page)
+            all += result.items
+            if (!result.hasMore) break
         }
         return all.distinctBy { it.track.id }
     }
@@ -620,16 +903,33 @@ class XimalayaApi(
             ?: throw ApiException("评论加载异常，平台接口可能已变更。稍后再试")
         val list = pagination.optJSONArray("list")
             ?: throw ApiException("评论加载异常，平台接口可能已变更。稍后再试")
-        val comments = parseComments(list)
-        val total = pagination.optInt("totalCount", comments.size)
-        val maxPage = pagination.optInt("maxPageId", 0)
-        // maxPageId 缺失时用 total/pageSize 推导，不能把还有评论说成到底。
+        return commentPage(parseComments(list), list.length(), pagination, page, pageSize)
+    }
+
+    /**
+     * 评论分页判据：maxPageId 优先，其次 total；两者都缺失时按
+     * 原始条数是否满页判。旧版 total 缺失时默认成过滤后条数，
+     * page*pageSize<total 几乎恒假，满页也说到底、翻不了页。
+     * total 缺失时回的 total 是已见条数下限（估算，界面只作展示）。
+     */
+    private fun commentPage(
+        comments: List<CommentItem>,
+        rawCount: Int,
+        container: JSONObject,
+        page: Int,
+        pageSize: Int,
+    ): CommentPage {
+        val total = optIntOrNull(container, "totalCount", "total")
+        val maxPage = optIntOrNull(container, "maxPageId") ?: 0
         val hasMore = when {
+            rawCount <= 0 -> false
             maxPage > 0 -> page < maxPage
-            total > 0 -> page * pageSize < total
-            else -> comments.size >= pageSize
+            total != null -> page * pageSize < total
+            else -> pageSize > 0 && rawCount >= pageSize
         }
-        return CommentPage(comments, total, hasMore)
+        val displayTotal = total
+            ?: ((page - 1).coerceAtLeast(0) * pageSize.coerceAtLeast(0) + rawCount)
+        return CommentPage(comments, displayTotal, hasMore)
     }
 
     /** 单集评论：mobile.ximalaya.com/comment-mobile/v1/track/comment/...。 */
@@ -653,15 +953,7 @@ class XimalayaApi(
             ?: throw ApiException("评论加载异常，平台接口可能已变更。稍后再试")
         val list = container.optJSONArray("list")
             ?: throw ApiException("评论加载异常，平台接口可能已变更。稍后再试")
-        val comments = parseComments(list)
-        val total = container.optInt("totalCount", container.optInt("total", comments.size))
-        val maxPage = container.optInt("maxPageId", 0)
-        val hasMore = when {
-            maxPage > 0 -> page < maxPage
-            total > 0 -> page * pageSize < total
-            else -> comments.size >= pageSize
-        }
-        return CommentPage(comments, total, hasMore)
+        return commentPage(parseComments(list), list.length(), container, page, pageSize)
     }
 
     internal fun parseComments(list: JSONArray): List<CommentItem> = buildList {
@@ -682,22 +974,26 @@ class XimalayaApi(
                     likes = o.optInt("likes"),
                     replyCount = o.optInt("replyCount"),
                     region = o.optString("region").ifBlank { null },
-                    isHighQuality = o.optBoolean("isHighQuality", false),
+                    isHighQuality = optBooleanLenient(o, "isHighQuality", false),
                 )
             )
         }
     }.distinctBy { it.id }
 
-    suspend fun myFollowing(uid: Long, page: Int = 1, pageSize: Int = 50): List<Anchor> {
-        if (uid <= 0) return emptyList()
+    suspend fun myFollowing(uid: Long, page: Int = 1, pageSize: Int = 50): List<Anchor> =
+        myFollowingPage(uid, page, pageSize).items
+
+    suspend fun myFollowingPage(uid: Long, page: Int = 1, pageSize: Int = 50): AnchorPage {
+        if (uid <= 0) return AnchorPage(emptyList(), false, 0, 0, page, pageSize)
         val json = getJson(
             "$BASE/revision/user/following?uid=$uid&page=$page&pageSize=$pageSize",
             referer = "$BASE/zhubo/$uid/follow",
         )
         checkRet(json, "同步关注")
-        val arr = json.optJSONObject("data")?.optJSONArray("followingsPageInfo")
+        val data = json.optJSONObject("data")
+        val arr = data?.optJSONArray("followingsPageInfo")
             ?: throw ApiException("关注同步异常，平台接口可能已变更。稍后再试")
-        return buildList {
+        val anchors = buildList {
             for (i in 0 until arr.length()) {
                 val o = arr.optJSONObject(i) ?: continue
                 add(
@@ -712,14 +1008,16 @@ class XimalayaApi(
                 )
             }
         }.filter { it.uid > 0 && it.nickname.isNotBlank() }
+        val (hasMore, total) = pagingInfo(arr.length(), page, pageSize, listOf(data))
+        return AnchorPage(anchors, hasMore, total, arr.length(), page, pageSize)
     }
 
     suspend fun myAllFollowing(uid: Long): List<Anchor> {
         val all = mutableListOf<Anchor>()
         for (page in 1..10) {
-            val batch = myFollowing(uid, page = page)
-            all += batch
-            if (batch.size < 50) break
+            val result = myFollowingPage(uid, page = page)
+            all += result.items
+            if (!result.hasMore) break
         }
         return all.distinctBy { it.uid }
     }
@@ -742,9 +1040,10 @@ class XimalayaApi(
                         .firstNotNullOfOrNull { o.optInt(it).takeIf { v -> v > 0 } } ?: 0,
                     playCount = o.optLong("playCount").takeIf { it > 0 }
                         ?: o.optLong("trackPlayCount"),
-                    playUrl = o.optString("src", o.optString("playUrl"))
-                        .takeIf { isPlainAudioUrl(it) },
-                    isPaid = o.optBoolean("isPaid", false),
+                    // 列表 src 若是试听片段不存，免得兜底路径拿它当正片。
+                    playUrl = o.optString("src", o.optString("playUrl")).trim()
+                        .takeIf { isPlainAudioUrl(it) && !isPreviewUrl(it) },
+                    isPaid = optBooleanLenient(o, "isPaid", false),
                     coverUrl = extractCoverUrl(o),
                     albumTitle = o.optString("albumName").ifBlank { null },
                 )

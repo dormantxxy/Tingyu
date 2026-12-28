@@ -12,6 +12,8 @@ data class HistoryItem(
     val coverUrl: String?,
     val positionMs: Long,
     val updatedAtMs: Long,
+    /** 断点来自云端合并且本机此后没听过：云端同会话进度推进时要跟上。 */
+    val fromCloud: Boolean = false,
 )
 
 /**
@@ -44,6 +46,7 @@ class HistoryStore(context: Context) {
                             coverUrl = o.optString("coverUrl").ifBlank { null },
                             positionMs = o.optLong("positionMs"),
                             updatedAtMs = o.optLong("updatedAtMs"),
+                            fromCloud = o.optBoolean("fromCloud", false),
                         )
                     )
                 }
@@ -51,33 +54,89 @@ class HistoryStore(context: Context) {
         }.getOrDefault(emptyList())
     }
 
-    fun record(track: Track, albumTitle: String, coverUrl: String?, positionMs: Long = 0) =
-        synchronized(LOCK) { recordLocked(track, albumTitle, coverUrl, positionMs) }
+    /**
+     * touchUpdatedAt=false 时已有记录只补元数据、不刷 updatedAt、
+     * 不挪到列表最前：快速切集还没真起播就被切走的集不能把历史
+     * 顺序顶乱（调用方确认起播后再用默认参数记录）。
+     */
+    fun record(
+        track: Track, albumTitle: String, coverUrl: String?,
+        positionMs: Long = 0, touchUpdatedAt: Boolean = true,
+    ) = synchronized(LOCK) {
+        recordLocked(track, albumTitle, coverUrl, positionMs, touchUpdatedAt)
+    }
 
-    private fun recordLocked(track: Track, albumTitle: String, coverUrl: String?, positionMs: Long = 0) {
-        val existing = list().firstOrNull { it.track.id == track.id }
+    private fun recordLocked(
+        track: Track, albumTitle: String, coverUrl: String?,
+        positionMs: Long = 0, touchUpdatedAt: Boolean = true,
+    ) {
+        val items = list()
+        val existing = items.firstOrNull { it.track.id == track.id }
         val item = HistoryItem(
-            track = track,
+            // 恢复/云端曲目时长可能为 0，不能把已知的真时长覆盖没，
+            // 否则断点归一化失去参照、续播判断跟着错。
+            track = if (track.durationSec > 0) track
+                else track.copy(durationSec = existing?.track?.durationSec ?: 0),
             albumTitle = albumTitle.ifBlank { track.albumTitle.orEmpty() },
             coverUrl = coverUrl ?: track.coverUrl,
             positionMs = if (positionMs > 0) positionMs else existing?.positionMs ?: 0,
-            updatedAtMs = System.currentTimeMillis(),
+            updatedAtMs = if (touchUpdatedAt || existing == null) {
+                System.currentTimeMillis()
+            } else existing.updatedAtMs,
+            // 真起播记录后这条就是本机记录，云端旧断点不能再覆盖；
+            // 不刷时间的补记保留原来源标记。
+            fromCloud = if (touchUpdatedAt) false else existing?.fromCloud ?: false,
         )
-        save(listOf(item) + list().filterNot { it.track.id == track.id })
+        save(
+            if (touchUpdatedAt || existing == null) {
+                listOf(item) + items.filterNot { it.track.id == track.id }
+            } else {
+                items.map { if (it.track.id == track.id) item else it }
+            }
+        )
     }
 
     /**
-     * 云端断点种入本机：同一集本机已经听得更远时不回退。
-     * 云端记录可能比本机旧（官方 App 上次同步前的位置），直接覆盖会
-     * 让继续收听倒退；取两者较远者，贴近结尾仍由 positionFor 归零。
+     * 云端断点种入本机（用户点云端卡片时）：卡片显示的就是这个断点，
+     * 种入后起播位置与显示一致。按时间覆盖、不取较远者（旧版取
+     * max，官方 App 倒回去重听后点卡片仍续到旧的更远位置）。
+     * startedAtMs 为云端记录开始时间（0=未知，按用户刚点击处理
+     * 直接覆盖）；给了时间且本机记录更新时保留本机断点。
+     * mergeCloud 的自动合并另按时间新旧取舍，见下。
      */
-    fun recordCloud(track: Track, albumTitle: String, coverUrl: String?, positionMs: Long) =
-        synchronized(LOCK) { recordCloudLocked(track, albumTitle, coverUrl, positionMs) }
+    fun recordCloud(
+        track: Track, albumTitle: String, coverUrl: String?,
+        positionMs: Long, startedAtMs: Long = 0,
+    ) = synchronized(LOCK) {
+        recordCloudLocked(track, albumTitle, coverUrl, positionMs, startedAtMs)
+    }
 
-    private fun recordCloudLocked(track: Track, albumTitle: String, coverUrl: String?, positionMs: Long) {
-        val existing = list().firstOrNull { it.track.id == track.id }
-        val merged = maxOf(positionMs, existing?.positionMs ?: 0)
-        recordLocked(track, albumTitle, coverUrl, merged)
+    private fun recordCloudLocked(
+        track: Track, albumTitle: String, coverUrl: String?,
+        positionMs: Long, startedAtMs: Long,
+    ) {
+        val items = list()
+        val existing = items.firstOrNull { it.track.id == track.id }
+        // 本机这条更新（且不是上次云端合并的副本）：云端旧断点
+        // 不能把本机新进度覆盖回去。
+        if (existing != null && startedAtMs > 0 && !existing.fromCloud &&
+            existing.updatedAtMs > startedAtMs
+        ) return
+        val item = HistoryItem(
+            track = if (track.durationSec > 0) track
+                else track.copy(durationSec = existing?.track?.durationSec ?: 0),
+            albumTitle = albumTitle.ifBlank { track.albumTitle.orEmpty() },
+            coverUrl = coverUrl ?: track.coverUrl,
+            // 直接覆盖（含 0）：不能走 recordLocked 的「0 保留旧断点」。
+            positionMs = positionMs.coerceAtLeast(0),
+            updatedAtMs = if (startedAtMs > 0) startedAtMs
+                else System.currentTimeMillis(),
+            fromCloud = startedAtMs > 0,
+        )
+        save(
+            (listOf(item) + items.filterNot { it.track.id == track.id })
+                .sortedByDescending { it.updatedAtMs }
+        )
     }
 
     fun updatePosition(trackId: Long, positionMs: Long, durable: Boolean = false) =
@@ -92,16 +151,36 @@ class HistoryStore(context: Context) {
             if (it.track.id == trackId) it.copy(
                 positionMs = positionMs,
                 updatedAtMs = System.currentTimeMillis(),
+                fromCloud = false,
             ) else it
         }, durable = durable)
+    }
+
+    /**
+     * 断点落盘（不存在则建记录）：解析地址期间暂停/seek 的 flush
+     * 发生在 onTrackStarted 建记录之前，旧版 updatePosition 找不到
+     * 记录直接丢弃，进程被杀后断点就没了。
+     */
+    fun upsertPosition(
+        track: Track, albumTitle: String, coverUrl: String?,
+        positionMs: Long, durable: Boolean = true,
+    ) = synchronized(LOCK) {
+        if (positionMs < 0) return@synchronized
+        if (list().any { it.track.id == track.id }) {
+            updatePositionLocked(track.id, positionMs, durable)
+        } else {
+            recordLocked(track, albumTitle, coverUrl, positionMs)
+            if (durable) save(list(), durable = true)
+        }
     }
 
     @Synchronized
     fun positionFor(trackId: Long): Long {
         val item = list().firstOrNull { it.track.id == trackId } ?: return 0
         val durationMs = item.track.durationSec * 1000L
-        // 已听完/贴近结尾的断点不再续播，否则点开就跳下一集。
-        if (durationMs > 0 && item.positionMs >= durationMs - 10_000) return 0
+        // 已听完的断点不再续播；只留 3 秒容差，暂停在结尾前几秒
+        // 也要能续上听完，不能一律打回开头（2026-12-28 反馈）。
+        if (durationMs > 0 && item.positionMs >= durationMs - 3_000) return 0
         return item.positionMs
     }
 
@@ -110,8 +189,13 @@ class HistoryStore(context: Context) {
     /**
      * 云端历史同步成功后合并进本机断点：更新后/重开 App 时即使云端
      * 还没拉回来、或从专辑页直接点这一集，也能按云端断点续播，
-     * 不再只在点「继续收听」卡片时才种入。同集取较远断点不倒退；
-     * 本机显式拖回 0 且比云端记录新时尊重本机（重听意图）。
+     * 不再只在点「继续收听」卡片时才种入。
+     *
+     * 取舍按时间新旧而不是取较远者（2026-12-28 修正）：旧版取
+     * max(本机, 云端)，用户在官方 App 倒回去重听、或在听屿听完
+     * 一集后云端旧断点仍更远时，续播会跳到早已听过的位置，
+     * 表现为「播放记录没法延续上次播放」。哪边的时间新用哪边；
+     * updatedAtMs 也记所选来源的时间，首页/我的页排序才一致。
      */
     fun mergeCloud(items: List<CloudHistoryItem>) = synchronized(LOCK) { mergeCloudLocked(items) }
 
@@ -121,17 +205,27 @@ class HistoryStore(context: Context) {
         for (cloud in items) {
             val local = merged[cloud.track.id]
             val cloudPos = cloud.breakSecond * 1000L
-            val position = when {
-                local == null -> cloudPos
-                local.positionMs == 0L && local.updatedAtMs > cloud.startedAtMs -> 0L
-                else -> maxOf(local.positionMs, cloudPos)
-            }
+            // 本机记录时间 >= 云端开始时间：本机这次收听更新，用本机
+            // 断点（含显式拖回 0 的重听意图）；反之官方 App 的记录
+            // 更新，用云端断点，哪怕它比本机旧断点更靠前。
+            // 本机断点若只是上次云端合并的副本（fromCloud），云端同一
+            // 会话 breakSecond 推进后必须跟上，不能因 updatedAt 与
+            // startedAt 相等就把旧位置当本机新记录守住。
+            val useLocal = local != null && !local.fromCloud &&
+                local.updatedAtMs >= cloud.startedAtMs
+            val position = if (useLocal) local.positionMs else cloudPos
+            val baseTrack = if (useLocal) local.track else cloud.track
             merged[cloud.track.id] = HistoryItem(
-                track = cloud.track,
+                track = if (baseTrack.durationSec > 0) baseTrack else baseTrack.copy(
+                    durationSec = maxOf(
+                        local?.track?.durationSec ?: 0, cloud.track.durationSec,
+                    ),
+                ),
                 albumTitle = cloud.albumTitle.ifBlank { local?.albumTitle.orEmpty() },
                 coverUrl = cloud.coverUrl ?: local?.coverUrl,
                 positionMs = position,
-                updatedAtMs = maxOf(local?.updatedAtMs ?: 0L, cloud.startedAtMs),
+                updatedAtMs = if (useLocal) local.updatedAtMs else cloud.startedAtMs,
+                fromCloud = !useLocal,
             )
         }
         save(merged.values.sortedByDescending { it.updatedAtMs })
@@ -210,6 +304,7 @@ class HistoryStore(context: Context) {
                     .put("coverUrl", item.coverUrl ?: "")
                     .put("positionMs", item.positionMs)
                     .put("updatedAtMs", item.updatedAtMs)
+                    .put("fromCloud", item.fromCloud)
             )
         }
         val edit = prefs.edit().putString(KEY, arr.toString())

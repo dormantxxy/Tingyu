@@ -30,8 +30,10 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -51,10 +53,12 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.lin.xmly.api.Album
+import com.lin.xmly.api.ApiException
 import com.lin.xmly.api.Track
 import com.lin.xmly.api.XimalayaApi
 import com.lin.xmly.api.Anchor
 import com.lin.xmly.api.CloudHistoryItem
+import com.lin.xmly.api.CurrentUserResult
 import com.lin.xmly.api.QrLoginSession
 import com.lin.xmly.api.UserProfile
 import com.lin.xmly.data.CookieStore
@@ -66,6 +70,8 @@ import com.lin.xmly.data.LaunchReporter
 import com.lin.xmly.data.HistoryStore
 import com.lin.xmly.data.Playlist
 import com.lin.xmly.data.PlaylistStore
+import com.lin.xmly.data.QueueKind
+import com.lin.xmly.data.QueueStore
 import com.lin.xmly.data.SearchHistoryStore
 import com.lin.xmly.data.SettingsStore
 import com.lin.xmly.feedback.DiagnosticsLog
@@ -168,8 +174,11 @@ class MainActivity : ComponentActivity() {
                 .format(java.util.Date(it))
         }.orEmpty()
         // 启动上报：冷启动报一次匿名 install_id + 版本 + 机型统计使用人数，
-        // 失败静默不打扰（LaunchReporter 内部吞错）。旋转重建不重复报。
-        if (savedInstanceState == null) {
+        // 失败静默不打扰（LaunchReporter 内部吞错）。用进程级静态标记判重：
+        // savedInstanceState 在进程被杀后恢复时非空、会漏报冷启动，
+        // 静态标记随进程生灭，旋转/重建不重复、真冷启动必报。
+        if (!launchReported) {
+            launchReported = true
             lifecycleScope.launch {
                 LaunchReporter.report(
                     installId = settingsStore.feedbackInstallId,
@@ -213,8 +222,14 @@ class MainActivity : ComponentActivity() {
         player.onPositionFlush = { track, position ->
             lastProgressSave = System.currentTimeMillis()
             // 暂停/seek/切集同步落盘，覆盖更新杀进程不丢断点。
-            historyStore.updatePosition(track.id, position, durable = true)
+            // upsert：解析期间 flush 时记录可能还没建，不能丢。
+            historyStore.upsertPosition(
+                track, player.currentAlbumTitle, player.currentCoverUrl,
+                position, durable = true,
+            )
         }
+        // 冷启动恢复态位置对齐历史断点（resumePositionFor 刚接好）。
+        player.applyRestoredBreakpoint()
         player.onCachedFileError = { track -> downloadStore.delete(track.id) }
         setContent {
             var themeMode by remember { mutableStateOf(themeStore.mode) }
@@ -251,6 +266,11 @@ class MainActivity : ComponentActivity() {
     override fun onDestroy() {
         player.release()
         super.onDestroy()
+    }
+
+    private companion object {
+        /** 进程级启动上报标记：本进程只报一次，进程重启自动重置。 */
+        @Volatile var launchReported = false
     }
 }
 
@@ -416,7 +436,7 @@ internal fun AppRoot(
     var detailPage by remember { mutableIntStateOf(1) }
     var canLoadMoreTracks by remember { mutableStateOf(false) }
     // 播放队列分页状态：与专辑页 tracks 分开，历史单集也能补齐同专辑队列，
-    // 且播到已加载末尾时自动接下一页，不在第 100 集断掉上一/下一集。
+    // 且播到已加载末尾时自动接下一页，不在分页边界断掉上一/下一集。
     var queueAlbumId by remember { mutableStateOf(0L) }
     var queueNextPage by remember { mutableIntStateOf(2) }
     var queueHasMore by remember { mutableStateOf(false) }
@@ -446,6 +466,66 @@ internal fun AppRoot(
     }
     var playRequestGeneration by remember { mutableIntStateOf(0) }
     var bottomOverlayHeight by remember { mutableStateOf(190.dp) }
+    // 全局错误提示（顶部条，自动消失）：播放/缓存/补队列失败无论用户
+    // 在哪一页都看得见，不再只写首页 homeMessage 或「我的」downloadError。
+    var globalMessage by remember { mutableStateOf<String?>(null) }
+    var globalMessageSeq by remember { mutableIntStateOf(0) }
+    fun showGlobalError(message: String) {
+        if (message.isBlank()) return
+        globalMessage = message
+        globalMessageSeq++
+    }
+    androidx.compose.runtime.LaunchedEffect(globalMessageSeq) {
+        if (globalMessageSeq > 0) {
+            delay(4_000)
+            globalMessage = null
+        }
+    }
+    // 缓存失败经 DownloadStore.lastError 暴露：转成全局提示，
+    // 在专辑页/播放页点缓存失败也能当场看到原因。
+    val downloadError = downloadStore?.lastError
+    androidx.compose.runtime.LaunchedEffect(downloadError) {
+        if (!downloadError.isNullOrBlank()) {
+            showGlobalError("缓存失败：$downloadError")
+        }
+    }
+    // 分类还没拉回时点了占位频道：记下待切换频道，分类到达后执行，
+    // 不以 albums 是否为空为条件（推荐已显示时点占位频道曾卡死）。
+    var pendingChannel by remember { mutableStateOf<Int?>(null) }
+    var homeFeedGeneration by remember { mutableIntStateOf(0) }
+    // 首页分页（推荐/分类/搜索共用当前列表状态，推荐另存缓存分页）：
+    // api 已有带 hasMore 的 AlbumPage 函数，按服务端 hasMore 加载更多。
+    var homePage by remember { mutableIntStateOf(1) }
+    var homeHasMore by remember { mutableStateOf(false) }
+    var homeLoadMoreLoading by remember { mutableStateOf(false) }
+    var recommendedPage by remember { mutableIntStateOf(1) }
+    var recommendedHasMore by remember { mutableStateOf(false) }
+    var activeSearchKeyword by remember { mutableStateOf("") }
+
+    /**
+     * 清账号相关数据（退出/明确登录失效/换账号共用）：订阅/喜欢/关注/
+     * 云端历史（含本机缓存）/推荐缓存一并清，订阅页与继续收听不再
+     * 显示旧账号内容。同步异常不走这里——异常不清数据、不假退出。
+     */
+    fun clearAccountData() {
+        subscriptions = emptyList()
+        likedTracks = emptyList()
+        following = emptyList()
+        cloudHistory = emptyList()
+        cloudHistoryMessage = null
+        subscriptionMessage = null
+        historyStore.clearCloudHistory()
+        recommendedAlbums = emptyList()
+        recommendedPage = 1
+        recommendedHasMore = false
+        if (homeChannel == 0 && homeKeyword.isBlank()) {
+            albums = emptyList()
+            homeFeedTitle = "为你推荐"
+            homePage = 1
+            homeHasMore = false
+            homeLoadMoreLoading = false
+        }
+    }
 
     var audioQuality by remember {
         mutableStateOf(settingsStore?.quality ?: com.lin.xmly.data.AudioQuality.HIGH)
@@ -467,11 +547,20 @@ internal fun AppRoot(
     var commentsPage by remember { mutableIntStateOf(1) }
     var commentsHasMore by remember { mutableStateOf(false) }
     fun loadComments(target: Route.Comments, page: Int) {
+        // 同步置位防重入：旧版在协程里才置 loading，连点加载更多会
+        // 在置位前重复发请求；第一页同步重置全部评论状态，
+        // 不让上一专辑/单集的总数、页码、hasMore 闪现在新评论页。
         if (page > 1 && commentsLoading) return
         val generation = if (page == 1) ++commentsGeneration else commentsGeneration
+        commentsLoading = true
+        if (page == 1) {
+            comments = emptyList()
+            commentsTotal = 0
+            commentsPage = 1
+            commentsHasMore = false
+            commentsMessage = null
+        }
         scope.launch {
-            commentsLoading = true
-            if (page == 1) { comments = emptyList(); commentsMessage = null }
             runCatching {
                 when {
                     target.trackId != null -> api.trackComments(target.trackId, page)
@@ -497,8 +586,10 @@ internal fun AppRoot(
 
     fun openComments(title: String, albumId: Long?, trackId: Long?, returnTo: Route) {
         val target = Route.Comments(title, albumId, trackId, returnTo)
-        navigate(target, RouteMotion.Push)
+        // 先同步重置评论状态再切页，新评论页第一帧就是空+加载中，
+        // 不闪上一专辑/单集的评论与总数。
         loadComments(target, 1)
+        navigate(target, RouteMotion.Push)
     }
 
     fun toggleDownload(track: Track, albumTitle: String, cover: String?) {
@@ -510,7 +601,7 @@ internal fun AppRoot(
         }
     }
 
-    player.onError = { homeMessage = it }
+    player.onError = { showGlobalError(it) }
 
     fun loadNextQueuePage() {
         if (queuePageLoading || !queueHasMore || queueAlbumId <= 0) return
@@ -519,12 +610,12 @@ internal fun AppRoot(
         val page = queueNextPage
         queuePageLoading = true
         scope.launch {
-            var more: List<Track>? = null
+            var more: com.lin.xmly.api.AlbumTracksPage? = null
             var failure: Throwable? = null
             // 瞬时网络抖动自动重试一次；仍失败保留 hasMore，用户再点
             // 下一集还能重试，不能把队列永久判死。
             for (attempt in 0..1) {
-                val result = runCatching { api.albumTracks(albumId, page = page) }
+                val result = runCatching { api.albumTracksPage(albumId, page = page) }
                 more = result.getOrNull()
                 failure = result.exceptionOrNull()
                 if (more != null) break
@@ -533,10 +624,15 @@ internal fun AppRoot(
             if (generation == queueGeneration) {
                 if (more != null && player.currentTrack?.albumId == albumId) {
                     queueNextPage = page + 1
-                    queueHasMore = more.size >= 100
-                    player.appendQueue(more, queueHasMore)
+                    // 服务端每页上限 30 集且自带 hasMore，不能按满页条数猜。
+                    queueHasMore = more.hasMore
+                    player.appendQueue(more.tracks, queueHasMore, nextPage = page + 1)
                 } else if (more == null) {
-                    homeMessage = "下一页节目加载失败：${failure?.message ?: "检查网络后点下一集重试"}"
+                    showGlobalError(
+                        "下一页节目加载失败：${failure?.message ?: "检查网络后点下一集重试"}"
+                    )
+                    // 清掉排队的切集意图：不清的话重试成功会多跳一集。
+                    player.clearPendingSkip()
                     player.setQueueAvailability(hasMore = true)
                 }
                 queuePageLoading = false
@@ -555,7 +651,37 @@ internal fun AppRoot(
         hasMore: Boolean,
         contextLoading: Boolean = false,
         startPositionMs: Long? = null,
+        queueKind: QueueKind? = null,
+        playlistId: Long = 0,
     ) {
+        val effectiveKind = queueKind ?: QueueKind.infer(albumId, tracks.size)
+        // 点的正是当前正在播/暂停的同一集：只切换播放/暂停并保持位置，
+        // 不重新起播倒退到断点/开头。队列上下文不同（专辑↔播放列表）
+        // 且新队列是完整列表时把队列接过去，位置仍不动；单集列表
+        // 不接，避免把已有完整队列截断成一集。
+        val selected = tracks.getOrNull(index)
+        if (selected != null && selected.id == player.currentTrack?.id) {
+            if (tracks.size > 1 &&
+                (albumId != queueAlbumId || tracks.size >= player.queueSize)
+            ) {
+                queueGeneration++
+                playRequestGeneration++
+                queueAlbumId = albumId
+                queueNextPage = nextPage
+                queueHasMore = hasMore
+                queuePageLoading = false
+                if (player.attachQueue(tracks, selected.id, hasMore, nextPage = nextPage)) {
+                    // attachQueue 默认把来源定为专辑，播放列表上下文要纠正，
+                    // 否则快照 kind 错、冷启动恢复会误补专辑队列。
+                    player.setQueueKind(effectiveKind, playlistId)
+                } else {
+                    queueHasMore = false
+                    player.setQueueAvailability(contextLoading = false, hasMore = false)
+                }
+            }
+            player.toggle()
+            return
+        }
         queueGeneration++
         playRequestGeneration++
         queueAlbumId = albumId
@@ -566,6 +692,8 @@ internal fun AppRoot(
             tracks, index, albumTitle, cover,
             contextLoading = contextLoading, hasMore = hasMore,
             startPositionMs = startPositionMs,
+            albumId = albumId, nextPage = nextPage,
+            queueKind = effectiveKind, playlistId = playlistId,
         )
     }
 
@@ -588,6 +716,7 @@ internal fun AppRoot(
             albumTitle = first.albumTitle ?: playlist.name,
             cover = first.coverUrl,
             nextPage = 1, hasMore = false,
+            queueKind = QueueKind.PLAYLIST, playlistId = playlist.id,
         )
         history = historyStore.list()
     }
@@ -611,7 +740,18 @@ internal fun AppRoot(
         cover: String?,
         startPlayback: Boolean = true,
         startPositionMs: Long? = null,
+        // 冷启动恢复补队列时传入快照已有队列：合并而非截断；
+        // 补队列失败时保留已有 hasMore/nextPage，不把队列判死。
+        mergeExistingTracks: List<Track> = emptyList(),
+        preservedHasMore: Boolean = false,
+        preservedNextPage: Int = 2,
     ) {
+        // 点当前正在播/暂停的同一集：切换播放/暂停、保持位置，
+        // 不按卡片断点倒退重播（卡片断点可能比当前位置旧）。
+        if (startPlayback && player.currentTrack?.id == track.id) {
+            player.toggle()
+            return
+        }
         val detail = detailAlbum
         if (startPlayback && track.albumId > 0 && detail?.id == track.albumId) {
             val index = tracks.indexOfFirst { it.id == track.id }
@@ -632,10 +772,12 @@ internal fun AppRoot(
             )
         } else {
             // 从仍在运行的播放服务恢复当前集：只补队列，不重播打断。
+            // 已有分页状态（快照 hasMore/nextPage）先保留，补队列
+            // 成功再更新、失败也不清掉。
             queueGeneration++
             queueAlbumId = track.albumId
-            queueNextPage = 1
-            queueHasMore = false
+            queueNextPage = preservedNextPage
+            queueHasMore = preservedHasMore
             queuePageLoading = false
         }
         if (track.albumId <= 0) {
@@ -650,58 +792,192 @@ internal fun AppRoot(
             var page = 1
             var found = false
             var hasMore = false
+            var foundNextPage = 2
             var failure: Throwable? = null
-            // 上限 50 页（5000 集）防异常专辑无限翻页；正常有声书远低于此。
-            while (page <= 50 && !found) {
-                var list: List<Track>? = null
-                for (attempt in 0..1) {
-                    val result = runCatching { api.albumTracks(track.albumId, page = page) }
-                    list = result.getOrNull()
-                    failure = result.exceptionOrNull()
-                    if (list != null) break
-                    if (attempt == 0) delay(600)
+            // 服务端每页只回 30 集（2026-12-28 实测），旧版按 100 集
+            // 判断分页，第 30 集之后的历史单集永远补不回队列、下一曲
+            // 必断。按服务端 hasMore 翻页，8 页一批并行拉（长篇听到
+            // 第几百集也不用串行等几十个请求），上限 200 页=6000 集。
+            while (page <= 200 && !found) {
+                val batchPages = (page until minOf(page + 8, 201)).toList()
+                val results = coroutineScope {
+                    batchPages.map { pg ->
+                        async {
+                            var r: Result<com.lin.xmly.api.AlbumTracksPage>? = null
+                            for (attempt in 0..1) {
+                                r = runCatching { api.albumTracksPage(track.albumId, page = pg) }
+                                if (r.isSuccess) break
+                                if (attempt == 0) delay(600)
+                            }
+                            pg to r!!
+                        }
+                    }.awaitAll()
                 }
-                if (list == null || list.isEmpty()) break
-                collected += list
-                if (list.any { it.id == track.id }) {
-                    found = true
-                    hasMore = list.size >= 100
-                    if (generation == queueGeneration) queueNextPage = page + 1
-                } else if (list.size < 100) {
-                    break
-                } else {
-                    page++
+                var stop = false
+                for ((pg, result) in results) {
+                    val pageResult = result.getOrNull()
+                    if (pageResult == null) {
+                        failure = result.exceptionOrNull()
+                        stop = true
+                        break
+                    }
+                    if (pageResult.tracks.isEmpty()) { stop = true; break }
+                    collected += pageResult.tracks
+                    if (pageResult.tracks.any { it.id == track.id }) {
+                        found = true
+                        hasMore = pageResult.hasMore
+                        foundNextPage = pg + 1
+                        break
+                    }
+                    if (!pageResult.hasMore) { stop = true; break }
                 }
+                if (found || stop) break
+                page += batchPages.size
             }
             if (generation != queueGeneration || player.currentTrack?.id != track.id) {
                 return@launch
             }
             if (found) {
+                // 与快照已有队列合并：collected 只到当前集所在页，
+                // 直接 attach 会把快照里当前集之后的队列截断。
+                val merged = (collected + mergeExistingTracks).distinctBy { it.id }
+                // 已有队列延伸得更远时保留它的分页状态，不回退 nextPage。
+                val effectiveNextPage = maxOf(foundNextPage, preservedNextPage)
+                val effectiveHasMore = if (preservedNextPage > foundNextPage) {
+                    preservedHasMore
+                } else hasMore
                 queueAlbumId = track.albumId
-                queueHasMore = hasMore
-                if (!player.attachQueue(collected, track.id, hasMore)) {
-                    queueHasMore = false
-                    player.setQueueAvailability(contextLoading = false, hasMore = false)
+                queueHasMore = effectiveHasMore
+                queueNextPage = effectiveNextPage
+                if (!player.attachQueue(
+                        merged, track.id, effectiveHasMore,
+                        nextPage = effectiveNextPage,
+                    )
+                ) {
+                    // 接队列失败也不清已有 hasMore，点下一集还能补页重试。
+                    queueHasMore = preservedHasMore
+                    queueNextPage = preservedNextPage
+                    player.setQueueAvailability(
+                        contextLoading = false, hasMore = preservedHasMore,
+                    )
                 }
             } else {
-                queueHasMore = false
-                player.setQueueAvailability(contextLoading = false, hasMore = false)
+                // 补队列失败保留已有队列与 hasMore，只关 contextLoading。
+                queueHasMore = preservedHasMore
+                queueNextPage = preservedNextPage
+                player.setQueueAvailability(
+                    contextLoading = false, hasMore = preservedHasMore,
+                )
                 if (failure != null) {
-                    homeMessage = "同专辑节目加载失败，上一/下一集暂时不可用：" +
-                        (failure.message ?: "检查网络后重新点这一集")
+                    showGlobalError(
+                        "同专辑节目加载失败，上一/下一集暂时不可用：" +
+                            (failure.message ?: "检查网络后重新点这一集")
+                    )
                 }
             }
         }
     }
 
-    // Activity 重建后服务还在播：恢复当前集并补齐同专辑队列。
-    player.onSessionRestored = { track ->
+    /**
+     * 继续收听/历史卡片点播：卡片显示的位置精确覆盖本机断点
+     * （upsertPosition 直接写，不取 max——倒回去重听的位置不能被
+     * 旧的更远断点顶回去）；点的是当前同一集则只切换播放/暂停。
+     * startPositionMs=0 表示本机记录、无显式位置，走历史断点。
+     */
+    fun playHistoryTrack(
+        track: Track,
+        albumTitle: String,
+        cover: String?,
+        startPositionMs: Long,
+    ) {
+        if (player.currentTrack?.id == track.id) {
+            player.toggle()
+            return
+        }
+        if (startPositionMs > 0) {
+            historyStore.upsertPosition(
+                track, albumTitle, cover, startPositionMs, durable = true,
+            )
+        }
+        playTrackInAlbum(
+            track, albumTitle, cover,
+            startPositionMs = startPositionMs.takeIf { it > 0 },
+        )
+        history = historyStore.list()
+    }
+
+    /**
+     * 冷启动/会话恢复的队列上下文判定（读队列快照 albumId）：
+     * - 快照 albumId=0 是播放列表队列（跨专辑），不补专辑队列，
+     *   否则恢复后队列被换成当前集所在专辑、连播顺序全错；
+     * - 快照未截断当前集之前（队列完整）不无条件补队列，
+     *   只把分页状态同步到界面层，点下一集/播到末尾正常补页；
+     * - 快照截断了之前才后台补齐，并与已有队列合并、失败保留 hasMore。
+     * 无快照匹配（只从 MediaItem 元数据恢复的单集）按专辑补队列。
+     */
+    fun restoreQueueContext(track: Track) {
+        val snapshot = runCatching { QueueStore(appContext).load() }.getOrNull()
+        if (snapshot != null && snapshot.current?.id == track.id) {
+            if (snapshot.queueKind != QueueKind.ALBUM || snapshot.albumId <= 0) {
+                queueGeneration++
+                queueAlbumId = 0
+                queueNextPage = 1
+                queueHasMore = false
+                queuePageLoading = false
+                player.setQueueAvailability(contextLoading = false, hasMore = false)
+                return
+            }
+            queueAlbumId = snapshot.albumId
+            queueNextPage = snapshot.nextPage
+            queueHasMore = snapshot.hasMore
+            queuePageLoading = false
+            if (!snapshot.truncatedBefore) {
+                queueGeneration++
+                player.setQueueAvailability(
+                    contextLoading = false, hasMore = snapshot.hasMore,
+                )
+                return
+            }
+            playTrackInAlbum(
+                track,
+                track.albumTitle.orEmpty(),
+                track.coverUrl,
+                startPlayback = false,
+                mergeExistingTracks = snapshot.tracks,
+                preservedHasMore = snapshot.hasMore,
+                preservedNextPage = snapshot.nextPage,
+            )
+            return
+        }
         playTrackInAlbum(
             track,
             track.albumTitle.orEmpty(),
             track.coverUrl,
             startPlayback = false,
+            preservedHasMore = player.queueHasMore,
         )
+    }
+
+    // Activity 重建后服务还在播：恢复当前集并按快照判定补队列。
+    player.onSessionRestored = { track -> restoreQueueContext(track) }
+
+    // 冷启动从队列快照恢复的当前集：按快照判定是否补队列，
+    // 播放列表队列不补专辑队列、完整队列不截断。只消费一次。
+    player.consumeRestoredTrack()?.let { track -> restoreQueueContext(track) }
+    // 播放列表/单集恢复 consumeRestoredTrack 不返回（不补专辑队列），
+    // 界面层分页状态也要同步成无专辑分页，避免点下一集等补页卡住。
+    var restoredNonAlbumSyncedFor by remember { mutableStateOf<Long?>(null) }
+    val restoredKind = player.restoredQueueKind
+    val restoredCurrentId = player.currentTrack?.id
+    if (restoredKind != null && restoredKind != QueueKind.ALBUM &&
+        restoredCurrentId != null && restoredNonAlbumSyncedFor != restoredCurrentId
+    ) {
+        restoredNonAlbumSyncedFor = restoredCurrentId
+        queueAlbumId = 0
+        queueNextPage = 1
+        queueHasMore = false
+        queuePageLoading = false
+        player.setQueueAvailability(contextLoading = false, hasMore = false)
     }
 
     /** 给缺封面的专辑用详情接口回填真封面（并发、失败保留原样）。 */
@@ -741,75 +1017,138 @@ internal fun AppRoot(
     var selectChannelAction: ((Int) -> Unit)? = null
 
     fun loadHomeFeed() {
-        val generation = ++searchGeneration
+        // 推荐刷新用独立代次：登录后无条件刷新推荐缓存时，不能作废
+        // 正在进行的分类/搜索加载，也不能把用户从当前频道拽回推荐。
+        val feedGeneration = ++homeFeedGeneration
+        val searchGenAtStart = searchGeneration
         scope.launch {
-            homeLoading = true; homeMessage = null
+            val showingRecommend = homeChannel <= 0 && homeKeyword.isBlank()
+            if (showingRecommend || pendingChannel != null) {
+                homeLoading = true
+                if (showingRecommend) homeMessage = null
+            }
             val categoriesDeferred = async { runCatching { api.categories() } }
             var failure: Throwable? = null
-            var result = runCatching { api.recommendedAlbums() }
-                .onFailure { failure = it }.getOrNull().orEmpty()
+            var resultPage = runCatching { api.recommendedAlbumsPage() }
+                .onFailure { failure = it }.getOrNull()
+            var result = resultPage?.items.orEmpty()
             if (result.isEmpty()) {
                 result = runCatching { api.exploreRecommendAlbums() }
                     .onFailure { if (failure == null) failure = it }
                     .getOrNull().orEmpty()
+                if (result.isNotEmpty()) resultPage = null // 兜底卡无分页
             }
             val cats = categoriesDeferred.await().getOrNull().orEmpty()
-            if (generation != searchGeneration) return@launch
+            if (feedGeneration != homeFeedGeneration) return@launch
             if (cats.isNotEmpty()) homeCategories = cats
-            if (homeChannel > 0 && homeKeyword.isBlank() &&
-                homeCategories.getOrNull(homeChannel - 1) != null &&
-                albums.isEmpty()
-            ) {
-                homeLoading = false
-                selectChannelAction?.invoke(homeChannel)
-                return@launch
-            }
             if (result.isNotEmpty()) {
                 recommendedAlbums = result
-                if (homeChannel == 0 && homeKeyword.isBlank()) {
-                    albums = result
-                    homeFeedTitle = "为你推荐"
-                }
-            } else if (homeChannel == 0 && homeKeyword.isBlank()) {
-                albums = emptyList()
-                homeMessage = (failure?.message ?: "推荐加载失败") + "，点「推荐」重试"
+                recommendedPage = 1
+                recommendedHasMore = resultPage?.hasMore == true
             }
-            homeLoading = false
+            // 占位频道待切换：分类一到就执行，不以 albums 是否为空
+            // 为条件（推荐已显示时点占位频道曾永远卡在推荐列表）。
+            val pending = pendingChannel
+            if (pending != null && homeKeyword.isBlank() &&
+                homeCategories.getOrNull(pending - 1) != null
+            ) {
+                pendingChannel = null
+                homeLoading = false
+                selectChannelAction?.invoke(pending)
+                return@launch
+            }
+            // 期间用户已切分类/搜索：只更新缓存，不动当前列表与 loading。
+            if (searchGenAtStart != searchGeneration) return@launch
+            when {
+                homeChannel <= 0 && homeKeyword.isBlank() -> {
+                    if (result.isNotEmpty()) {
+                        albums = result
+                        homeFeedTitle = "为你推荐"
+                        homeMessage = null
+                        homePage = 1
+                        homeHasMore = recommendedHasMore
+                        homeLoadMoreLoading = false
+                    } else {
+                        albums = emptyList()
+                        homeHasMore = false
+                        homeMessage = (failure?.message ?: "推荐加载失败") +
+                            "，点「推荐」重试"
+                    }
+                    homeLoading = false
+                }
+                pendingChannel != null -> {
+                    // 分类仍未拉回：保留待切换，用户再点频道可重试，
+                    // 不能一直转圈卡死。分类已到但用户在输搜索词时
+                    // 静默保留待切换，不误报失败。
+                    homeLoading = false
+                    if (homeCategories.isEmpty()) {
+                        homeMessage = "分类加载失败，点频道重试"
+                    }
+                }
+                else -> Unit // 分类/搜索页的后台推荐刷新，不打扰当前页
+            }
         }
     }
 
     /** 频道切换：0=真推荐流，其余=真分类专辑（category/v2/albums）。 */
     fun selectChannel(index: Int) {
-        homeChannel = index
+        // 负数频道是主播搜索态（-1）：清空搜索回这里按推荐处理，
+        // 不能把 -1 当频道下标卡在搜索结果上。
+        val target = index.coerceAtLeast(0)
+        homeChannel = target
         homeKeyword = ""
-        if (index == 0) {
+        if (target == 0) {
+            pendingChannel = null
+            activeSearchKeyword = ""
             homeFeedTitle = "为你推荐"
             if (recommendedAlbums.isNotEmpty()) {
                 searchGeneration++
                 albums = recommendedAlbums; homeMessage = null; homeLoading = false
+                homePage = recommendedPage
+                homeHasMore = recommendedHasMore
+                homeLoadMoreLoading = false
             } else {
                 loadHomeFeed()
             }
             return
         }
-        val category = homeCategories.getOrNull(index - 1) ?: run {
-            // 分类还没拉回来就点了占位频道：先补拉，回来再切
-            loadHomeFeed()
+        val category = homeCategories.getOrNull(target - 1) ?: run {
+            if (homeCategories.isNotEmpty()) {
+                // 真分类已回来但下标越界（占位频道比真分类多）：回推荐，不卡死。
+                selectChannel(0)
+            } else {
+                // 分类还没拉回来就点了占位频道：记录待切换并补拉，
+                // 分类到达后 loadHomeFeed 执行切换。
+                pendingChannel = target
+                homeLoading = true
+                homeMessage = null
+                loadHomeFeed()
+            }
             return
         }
+        pendingChannel = null
+        activeSearchKeyword = ""
+        homePage = 1
+        homeHasMore = false
+        homeLoadMoreLoading = false
         val generation = ++searchGeneration
         homeFeedTitle = category.title
         scope.launch {
             homeLoading = true; homeMessage = null
-            runCatching { api.categoryAlbums(category.id) }
-                .onSuccess { result ->
+            runCatching { api.categoryAlbumsPage(category.id) }
+                .onSuccess { pageResult ->
                     if (generation != searchGeneration) return@onSuccess
-                    albums = result
-                    if (result.isEmpty()) homeMessage = "这个分类暂时没有专辑，换个频道看看"
+                    albums = pageResult.items
+                    homePage = 1
+                    homeHasMore = pageResult.hasMore && pageResult.items.isNotEmpty()
+                    if (pageResult.items.isEmpty()) {
+                        homeMessage = "这个分类暂时没有专辑，换个频道看看"
+                    }
                 }
                 .onFailure {
                     if (generation == searchGeneration) {
                         albums = emptyList()
+                        homeHasMore = false
                         homeMessage = it.message ?: "分类加载失败，点频道重试"
                     }
                 }
@@ -824,6 +1163,11 @@ internal fun AppRoot(
             selectChannel(homeChannel)
             return
         }
+        pendingChannel = null
+        activeSearchKeyword = keyword
+        homePage = 1
+        homeHasMore = false
+        homeLoadMoreLoading = false
         // 只记用户在搜索框主动提交的词；点主播名跳转不记。
         if (recordHistory) {
             searchHistoryStore?.let { searchHistory = it.record(keyword) }
@@ -832,9 +1176,12 @@ internal fun AppRoot(
         homeFeedTitle = "搜索结果"
         scope.launch {
             homeLoading = true; homeMessage = null
-            runCatching { api.searchAlbums(keyword) }
-                .onSuccess { result ->
+            runCatching { api.searchAlbumsPage(keyword) }
+                .onSuccess { pageResult ->
                     if (generation != searchGeneration) return@onSuccess
+                    val result = pageResult.items
+                    homePage = 1
+                    homeHasMore = pageResult.hasMore && result.isNotEmpty()
                     if (result.isEmpty()) {
                         // 空结果不能留着上一轮列表冒充这次搜索结果。
                         albums = emptyList()
@@ -856,6 +1203,7 @@ internal fun AppRoot(
                 .onFailure {
                     if (generation == searchGeneration) {
                         albums = emptyList()
+                        homeHasMore = false
                         homeMessage = it.message ?: "搜索失败"
                     }
                 }
@@ -863,25 +1211,97 @@ internal fun AppRoot(
         }
     }
 
+    /**
+     * 首页加载更多：按当前上下文（搜索词/推荐/分类）拉下一页并去重追加。
+     * 同步置位防连点重复请求；失败保留 hasMore 可重试并全局提示；
+     * 期间切频道/新搜索则旧结果不落到新列表。
+     */
+    fun loadMoreHome() {
+        if (homeLoading || homeLoadMoreLoading || !homeHasMore) return
+        val keyword = activeSearchKeyword
+        val channel = homeChannel
+        val category = if (keyword.isBlank() && channel > 0) {
+            homeCategories.getOrNull(channel - 1) ?: return
+        } else null
+        val nextPage = homePage + 1
+        val generation = searchGeneration
+        homeLoadMoreLoading = true
+        scope.launch {
+            val result = runCatching {
+                when {
+                    keyword.isNotBlank() -> api.searchAlbumsPage(keyword, page = nextPage)
+                    channel <= 0 -> api.recommendedAlbumsPage(page = nextPage)
+                    else -> api.categoryAlbumsPage(category!!.id, page = nextPage)
+                }
+            }
+            if (generation != searchGeneration ||
+                keyword != activeSearchKeyword || channel != homeChannel
+            ) {
+                return@launch
+            }
+            result.onSuccess { pageResult ->
+                albums = (albums + pageResult.items).distinctBy { it.id }
+                homePage = nextPage
+                homeHasMore = pageResult.hasMore && pageResult.items.isNotEmpty()
+                if (keyword.isBlank() && channel <= 0) {
+                    recommendedAlbums = albums
+                    recommendedPage = nextPage
+                    recommendedHasMore = homeHasMore
+                }
+            }.onFailure {
+                showGlobalError("加载更多失败：${it.message ?: "检查网络后重试"}")
+            }
+            homeLoadMoreLoading = false
+        }
+    }
+
+    /** 列表专辑与详情专辑字段合并：非空/非零优先，详情缺字段不盖掉列表已有值。 */
+    fun mergeAlbum(listAlbum: Album, detail: Album): Album = Album(
+        id = listAlbum.id,
+        title = detail.title.ifBlank { listAlbum.title },
+        coverUrl = detail.coverUrl?.takeIf { it.isNotBlank() } ?: listAlbum.coverUrl,
+        anchorName = detail.anchorName?.takeIf { it.isNotBlank() } ?: listAlbum.anchorName,
+        intro = detail.intro?.takeIf { it.isNotBlank() } ?: listAlbum.intro,
+        playCount = if (detail.playCount > 0) detail.playCount else listAlbum.playCount,
+        trackCount = if (detail.trackCount > 0) detail.trackCount else listAlbum.trackCount,
+        isPaid = detail.isPaid || listAlbum.isPaid,
+        anchorUid = if (detail.anchorUid > 0) detail.anchorUid else listAlbum.anchorUid,
+        lastTrackTitle = listAlbum.lastTrackTitle ?: detail.lastTrackTitle,
+    )
+
     fun playAlbum(album: Album) {
         val request = ++playRequestGeneration
         scope.launch {
-            val cover = album.coverUrl?.takeIf { it.isNotBlank() }
-                ?: runCatching { api.albumDetail(album.id).coverUrl }.getOrNull()
-            runCatching { api.albumTracks(album.id) }
-                .onSuccess { list ->
+            // 封面与曲目并行拉：缺封面时旧版先等详情接口才拉曲目，
+            // 详情慢/超时就迟迟不起播。曲目回来立即播，封面赶上就用、
+            // 没赶上用曲目自带封面兜底，不阻塞播放。
+            val coverDeferred = if (album.coverUrl.isNullOrBlank()) {
+                async {
+                    runCatching { api.albumDetail(album.id).coverUrl }.getOrNull()
+                }
+            } else null
+            runCatching { api.albumTracksPage(album.id) }
+                .onSuccess { pageResult ->
                     if (request != playRequestGeneration) return@onSuccess
-                    if (list.isEmpty()) homeMessage = "这个专辑暂时没有可播的节目"
-                    else startQueue(
-                        list, 0, album.id, album.title, cover,
-                        nextPage = 2, hasMore = list.size >= 100,
-                    )
+                    if (pageResult.tracks.isEmpty()) {
+                        showGlobalError("这个专辑暂时没有可播的节目")
+                    } else {
+                        val cover = album.coverUrl?.takeIf { it.isNotBlank() }
+                            ?: coverDeferred
+                                ?.takeIf { it.isCompleted }
+                                ?.let { runCatching { it.await() }.getOrNull() }
+                        startQueue(
+                            pageResult.tracks, 0, album.id, album.title, cover,
+                            nextPage = 2, hasMore = pageResult.hasMore,
+                        )
+                    }
                 }
                 .onFailure {
                     if (request == playRequestGeneration) {
-                        homeMessage = it.message ?: "播放失败"
+                        showGlobalError(it.message ?: "播放失败")
                     }
                 }
+            coverDeferred?.cancel()
         }
     }
 
@@ -897,17 +1317,25 @@ internal fun AppRoot(
         detailPage = 1
         canLoadMoreTracks = false
         detailMessage = null
+        detailLoading = true
         navigate(Route.AlbumDetail(album, returnTo), RouteMotion.Push)
+        // 详情与曲目并行拉：旧版串行，详情慢则曲目迟迟不显示；
+        // 详情回来与列表字段合并（非空优先），失败保留列表专辑。
         scope.launch {
-            detailLoading = true
             runCatching { api.albumDetail(album.id) }
-                .onSuccess { if (generation == detailGeneration) detailAlbum = it }
-            runCatching { api.albumTracks(album.id) }
-                .onSuccess {
+                .onSuccess { detail ->
+                    if (generation == detailGeneration) {
+                        detailAlbum = mergeAlbum(album, detail)
+                    }
+                }
+        }
+        scope.launch {
+            runCatching { api.albumTracksPage(album.id) }
+                .onSuccess { pageResult ->
                     if (generation != detailGeneration) return@onSuccess
-                    tracks = it
-                    canLoadMoreTracks = it.size >= 100
-                    if (it.isEmpty()) {
+                    tracks = pageResult.tracks
+                    canLoadMoreTracks = pageResult.hasMore
+                    if (pageResult.tracks.isEmpty()) {
                         detailMessage = "曲目列表为空，这个专辑可能已下架或需要登录后查看"
                     }
                 }
@@ -981,38 +1409,79 @@ internal fun AppRoot(
         lastAccountSyncAt = System.currentTimeMillis()
         scope.launch {
             syncing = true
-            // 云端历史与订阅/喜欢/关注并行拉：旧版串行且历史排最后，
+            // 云端历史与当前用户并行拉：旧版串行且历史排最后，
             // 前面任一接口慢/超时，听书进度就迟迟不同步甚至被拖没。
             val cloudDeferred = async { runCatching { api.myAllCloudHistory() } }
-            val userResult = runCatching { api.currentUser() }
+            // 三态区分：明确未登录才清登录态；接口/网络异常只提示
+            // 同步异常，保留已有订阅/云端缓存、不假退出。
+            val userResult = runCatching { api.currentUserResult() }
+                .getOrElse {
+                    CurrentUserResult.Error(it.message ?: "同步账号失败，请稍后重试")
+                }
             if (generation != syncGeneration) return@launch
-            val user = userResult.getOrNull()
-            if (user == null && userResult.exceptionOrNull() == null) {
-                // 明确 401 才是登录失效；网络失败不打回登录页（见下）。
+            if (userResult is CurrentUserResult.NotLoggedIn) {
+                // 明确失效：清 Cookie 与全部账号数据，订阅页/继续收听
+                // 不再显示旧账号，推荐缓存也清掉等重新登录后刷新。
+                cloudDeferred.cancel()
+                syncGeneration++
+                cookieStore.clear()
                 loggedIn = false
                 profile = null
-                cloudHistory = emptyList()
-                historyStore.clearCloudHistory()
+                clearAccountData()
                 mineMessage = "登录已失效，请重新扫码登录"
                 refreshQr()
+                loadHomeFeed()
                 syncing = false
                 return@launch
             }
+            val user = (userResult as? CurrentUserResult.LoggedIn)?.profile
+            val userError = (userResult as? CurrentUserResult.Error)?.message
             if (user != null) {
+                val previousUid = profile?.uid
+                    ?: cookieStore.uid()?.toLongOrNull()
+                if (previousUid != null && previousUid != user.uid) {
+                    // 换账号：先清旧账号数据再同步新账号，
+                    // 同步失败也不能把旧订阅/历史挂在新账号下。
+                    clearAccountData()
+                }
                 profile = user
                 loggedIn = true
             }
+            // 异常时仍尝试同步其余数据（关注用已知 uid），
+            // 任一成功就更新、失败保留旧数据。
+            val followUid = user?.uid ?: profile?.uid
+                ?: cookieStore.uid()?.toLongOrNull()
             val subsDeferred = async { runCatching { api.myAllSubscriptions() } }
             val likesDeferred = async { runCatching { api.myAllLikedTracks() } }
             val followsDeferred = async {
-                if (user != null) runCatching { api.myAllFollowing(user.uid) }
-                else Result.failure(IllegalStateException("账号同步失败"))
+                if (followUid != null && followUid > 0) {
+                    runCatching { api.myAllFollowing(followUid) }
+                } else {
+                    Result.failure(IllegalStateException("账号同步失败"))
+                }
             }
             val cloudHist = cloudDeferred.await()
             val subs = subsDeferred.await()
             val likes = likesDeferred.await()
             val follows = followsDeferred.await()
             if (generation != syncGeneration) return@launch
+            // 账号接口明确 401 同样是登录失效（当前用户接口异常时兜底判定）；
+            // 403/风控/网络失败不算失效，不清数据。
+            val explicitExpired = listOf(cloudHist, subs, likes).any { result ->
+                (result.exceptionOrNull() as? ApiException)?.ret == 401
+            }
+            if (explicitExpired && cookieStore.isLoggedIn) {
+                syncGeneration++
+                cookieStore.clear()
+                loggedIn = false
+                profile = null
+                clearAccountData()
+                mineMessage = "登录已失效，请重新扫码登录"
+                refreshQr()
+                loadHomeFeed()
+                syncing = false
+                return@launch
+            }
             subs.onSuccess { subscriptions = it }
             likes.onSuccess { likedTracks = it }
             follows.onSuccess { following = it }
@@ -1023,7 +1492,7 @@ internal fun AppRoot(
                 // 从专辑页直接点集也按云端断点续播。
                 historyStore.saveCloudHistory(it)
                 historyStore.mergeCloud(it)
-                refreshHistory()
+                history = historyStore.list()
             }.onFailure {
                 // 同步失败保留缓存显示，只在「我的」说明，不把进度清空。
                 cloudHistoryMessage = "云端历史同步失败：${it.message ?: "稍后再试"}"
@@ -1033,20 +1502,45 @@ internal fun AppRoot(
             ).mapNotNull { (label, result) ->
                 result.exceptionOrNull()?.let { "$label（${it.message ?: "失败"}）" }
             }
-            subscriptionMessage = failures.firstOrNull()?.let { "同步失败：$it" }
+            subscriptionMessage = when {
+                failures.isNotEmpty() ->
+                    "同步异常，已保留上次数据：${failures.first()}"
+                userError != null -> "同步异常，已保留上次数据：$userError"
+                else -> null
+            }
             if (showMessage) {
-                mineMessage = if (user == null) {
-                    "同步失败：${userResult.exceptionOrNull()?.message ?: "检查网络后重试"}"
-                } else if (failures.isEmpty() && cloudHistoryMessage == null) {
-                    "已同步：订阅 ${subscriptions.size}、喜欢 ${likedTracks.size}、关注 ${following.size}、历史 ${cloudHistory.size}"
-                } else {
-                    "账号已登录，部分同步失败：" +
-                        (failures + listOfNotNull(cloudHistoryMessage?.let { "云端历史" }))
-                            .joinToString("、")
+                mineMessage = when {
+                    user == null ->
+                        "同步异常，已保留上次数据：${userError ?: "检查网络后重试"}"
+                    failures.isEmpty() && cloudHistoryMessage == null ->
+                        "已同步：订阅 ${subscriptions.size}、喜欢 ${likedTracks.size}、" +
+                            "关注 ${following.size}、历史 ${cloudHistory.size}"
+                    else ->
+                        "账号已登录，部分同步失败：" +
+                            (failures + listOfNotNull(
+                                cloudHistoryMessage?.let { "云端历史" }
+                            )).joinToString("、")
                 }
             }
             syncing = false
         }
+    }
+
+    /**
+     * 登录成功统一收尾（扫码/Cookie 共用）：换账号先清旧账号数据，
+     * 同步账号并无条件刷新首页推荐（不在推荐频道也刷新缓存，
+     * 回到推荐就是新账号的个性化列表，不再只在频道 0 才刷新）。
+     */
+    fun onLoginSuccess(user: UserProfile, cookie: String, successMessage: String) {
+        val previousUid = profile?.uid ?: cookieStore.uid()?.toLongOrNull()
+        if (previousUid != user.uid) clearAccountData()
+        cookieValidationGeneration++
+        cookieStore.cookie = cookie
+        loggedIn = true
+        profile = user
+        mineMessage = successMessage
+        syncAccount()
+        loadHomeFeed()
     }
 
     // 切回前台重同步：旧版只在冷启动同步一次，在官方 App 听完
@@ -1086,23 +1580,24 @@ internal fun AppRoot(
                 // 先验证 Cookie 真能拿到当前用户，再宣布登录成功；
                 // 半截 Cookie 直接存下会让界面假登录、同步全失败。
                 qrMessage = "扫码确认成功，正在验证登录…"
-                val user = runCatching { api.currentUser(cookie) }.getOrNull()
-                if (user == null) {
+                val result = runCatching { api.currentUserResult(cookie) }
+                    .getOrElse {
+                        CurrentUserResult.Error(it.message ?: "登录验证失败")
+                    }
+                if (result !is CurrentUserResult.LoggedIn) {
                     qrSession = null
                     qrExpired = true
-                    qrMessage = "登录验证失败，请刷新二维码重新扫码"
+                    qrMessage = when (result) {
+                        is CurrentUserResult.Error ->
+                            "登录验证失败：${result.message}，请刷新二维码重新扫码"
+                        else -> "登录验证失败，请刷新二维码重新扫码"
+                    }
                     return@LaunchedEffect
                 }
-                cookieValidationGeneration++
-                cookieStore.cookie = cookie
-                loggedIn = true
-                profile = user
                 qrSession = null
                 qrExpired = false
                 qrMessage = null
-                mineMessage = "扫码登录成功，正在同步账号…"
-                syncAccount()
-                if (homeChannel == 0) loadHomeFeed()
+                onLoginSuccess(result.profile, cookie, "扫码登录成功，正在同步账号…")
                 return@LaunchedEffect
             }
         }
@@ -1121,11 +1616,12 @@ internal fun AppRoot(
         scope.launch {
             detailLoading = true
             val nextPage = detailPage + 1
-            runCatching { api.albumTracks(album.id, page = nextPage) }
-                .onSuccess { more ->
+            runCatching { api.albumTracksPage(album.id, page = nextPage) }
+                .onSuccess { pageResult ->
                     if (generation != detailGeneration) return@onSuccess
+                    val more = pageResult.tracks
                     val merged = (tracks + more).distinctBy { it.id }
-                    canLoadMoreTracks = more.size >= 100
+                    canLoadMoreTracks = pageResult.hasMore
                     tracks = merged
                     detailPage = nextPage
                     // 正在播这个专辑时，手动加载的曲目也要接进播放队列，
@@ -1134,8 +1630,8 @@ internal fun AppRoot(
                         player.currentTrack?.albumId == album.id
                     ) {
                         queueNextPage = nextPage + 1
-                        queueHasMore = more.size >= 100
-                        player.appendQueue(merged, queueHasMore)
+                        queueHasMore = pageResult.hasMore
+                        player.appendQueue(merged, queueHasMore, nextPage = nextPage + 1)
                     }
                     if (more.isEmpty()) detailMessage = "已经到底了"
                 }
@@ -1163,24 +1659,14 @@ internal fun AppRoot(
             when (val r = currentRoute) {
                 Route.Home -> HomeScreen(
                     albums, homeLoading, homeMessage, { search(it) }, ::openAlbum,
-                    continueLabel = (cloudHistory.firstOrNull()?.albumTitle
+                    continueLabel = ((if (loggedIn) cloudHistory else emptyList())
+                        .firstOrNull()?.albumTitle
                         ?: history.firstOrNull()?.albumTitle)
                         ?.takeIf { it.isNotBlank() }?.take(8),
                     onPlayAlbum = ::playAlbum,
-                    cloudHistory = cloudHistory,
+                    cloudHistory = if (loggedIn) cloudHistory else emptyList(),
                     history = history,
-                    onPlayHistory = { track, albumTitle, cover, startPositionMs ->
-                        if (startPositionMs > 0) {
-                            historyStore.recordCloud(track, albumTitle, cover, startPositionMs)
-                        }
-                        // 卡片显示的断点显式传给播放器同步捕获，
-                        // 不靠解析地址后回读历史（窗口期可能被 0 覆盖）。
-                        playTrackInAlbum(
-                            track, albumTitle, cover,
-                            startPositionMs = startPositionMs.takeIf { it > 0 },
-                        )
-                        refreshHistory()
-                    },
+                    onPlayHistory = ::playHistoryTrack,
                     keyword = homeKeyword,
                     onKeywordChange = { value ->
                         val wasBlank = homeKeyword.isBlank()
@@ -1208,10 +1694,12 @@ internal fun AppRoot(
                         searchHistory = searchHistoryStore?.clear() ?: emptyList()
                     },
                     bottomInset = bottomOverlayHeight,
+                    currentTrackId = player.currentTrack?.id,
+                    isPlaying = player.isPlaying,
                 )
                 Route.Subscriptions -> SubscriptionScreen(
                     loggedIn = loggedIn,
-                    albums = subscriptions,
+                    albums = if (loggedIn) subscriptions else emptyList(),
                     loading = syncing,
                     message = subscriptionMessage,
                     onRefresh = { syncAccount() },
@@ -1240,24 +1728,30 @@ internal fun AppRoot(
                                 cookieValidating = true
                                 mineMessage = "正在验证登录…"
                                 val normalized = CookieStore.normalize(cookieDraft)
-                                val result = runCatching { api.currentUser(normalized) }
+                                val result = runCatching {
+                                    api.currentUserResult(normalized)
+                                }.getOrElse {
+                                    CurrentUserResult.Error(
+                                        it.message ?: "验证失败，检查网络后重试"
+                                    )
+                                }
                                 if (generation != cookieValidationGeneration) {
                                     cookieValidating = false
                                     return@launch
                                 }
-                                val user = result.getOrNull()
-                                if (user == null) {
-                                    mineMessage = result.exceptionOrNull()?.let {
-                                        "验证失败：${it.message ?: "检查网络后重试"}"
-                                    } ?: "Cookie 已失效或不完整，请重新复制，或扫码登录"
-                                } else {
-                                    cookieStore.cookie = normalized
-                                    loggedIn = true
-                                    profile = user
-                                    cookieDraft = ""
-                                    mineMessage = "登录成功，正在同步账号…"
-                                    syncAccount()
-                                    if (homeChannel == 0) loadHomeFeed()
+                                when (result) {
+                                    is CurrentUserResult.LoggedIn -> {
+                                        cookieDraft = ""
+                                        onLoginSuccess(
+                                            result.profile, normalized,
+                                            "登录成功，正在同步账号…",
+                                        )
+                                    }
+                                    is CurrentUserResult.Error ->
+                                        mineMessage = "验证失败：${result.message}"
+                                    CurrentUserResult.NotLoggedIn ->
+                                        mineMessage =
+                                            "Cookie 已失效或不完整，请重新复制，或扫码登录"
                                 }
                                 cookieValidating = false
                             }
@@ -1271,39 +1765,26 @@ internal fun AppRoot(
                         cookieStore.clear()
                         loggedIn = false
                         profile = null
-                        subscriptions = emptyList()
-                        likedTracks = emptyList()
-                        following = emptyList()
-                        cloudHistory = emptyList()
-                        cloudHistoryMessage = null
-                        historyStore.clearCloudHistory()
+                        // 订阅/喜欢/关注/云端历史/推荐缓存全清，
+                        // 再拉匿名推荐，订阅页不显示旧账号。
+                        clearAccountData()
                         mineMessage = "已退出登录"
                         refreshQr()
+                        loadHomeFeed()
                     },
                     onSync = { syncAccount() },
                     syncing = syncing,
-                    subscriptions = subscriptions,
-                    likedTracks = likedTracks,
-                    following = following,
+                    subscriptions = if (loggedIn) subscriptions else emptyList(),
+                    likedTracks = if (loggedIn) likedTracks else emptyList(),
+                    following = if (loggedIn) following else emptyList(),
                     history = history,
-                    cloudHistory = cloudHistory,
+                    cloudHistory = if (loggedIn) cloudHistory else emptyList(),
                     cloudHistoryMessage = cloudHistoryMessage,
                     onOpenAlbum = ::openAlbum,
-                    onPlayTrack = { track, albumTitle, cover, startPositionMs ->
-                        // 云端断点种进本机历史（不回退本机更远断点），按断点续播
-                        if (startPositionMs > 0) {
-                            historyStore.recordCloud(track, albumTitle, cover, startPositionMs)
-                        }
-                        // 卡片显示的断点显式传给播放器同步捕获，
-                        // 不靠解析地址后回读历史（窗口期可能被 0 覆盖）。
-                        playTrackInAlbum(
-                            track, albumTitle, cover,
-                            startPositionMs = startPositionMs.takeIf { it > 0 },
-                        )
-                        refreshHistory()
-                    },
+                    onPlayTrack = ::playHistoryTrack,
                     onClearHistory = {
                         historyStore.clear()
+                        player.clearRestoredQueue()
                         refreshHistory()
                         mineMessage = "本机收听历史已清空"
                     },
@@ -1377,6 +1858,8 @@ internal fun AppRoot(
                         openAddToPlaylist(track, a.title, a.coverUrl)
                     },
                     bottomInset = bottomOverlayHeight,
+                    backdrop = backdrop,
+                    onRetryTracks = { openAlbum(detailAlbum ?: r.album, r.returnTo) },
                 )
                 is Route.Player -> PlayerScreen(
                     player,
@@ -1433,6 +1916,7 @@ internal fun AppRoot(
                     historyCount = history.size,
                     onClearHistory = {
                         historyStore.clear()
+                        player.clearRestoredQueue()
                         refreshHistory()
                     },
                     versionName = appVersionName,
@@ -1564,12 +2048,15 @@ internal fun AppRoot(
         ) {
             Column(
                 modifier = Modifier
-                    .navigationBarsPadding()
-                    .padding(horizontal = 14.dp, vertical = 10.dp)
+                    // onSizeChanged 必须在最外层：旧版在 navigationBarsPadding
+                    // 内侧量高，量不到导航栏 inset，各页底部留白少一截，
+                    // 最后一项被浮层+导航栏盖住。外层量高含 inset 与内边距。
                     .onSizeChanged {
-                        // 实测浮层高度下发各页留白，最后一项不再被玻璃条盖住。
-                        bottomOverlayHeight = with(overlayDensity) { it.height.toDp() } + 20.dp
-                    },
+                        bottomOverlayHeight =
+                            with(overlayDensity) { it.height.toDp() } + 10.dp
+                    }
+                    .navigationBarsPadding()
+                    .padding(horizontal = 14.dp, vertical = 10.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 // 迷你播放器（真玻璃 + 底部进度线）：首次出现从底栏上方升起展开
@@ -1762,6 +2249,64 @@ internal fun AppRoot(
                     playlistMessage = null
                 },
             )
+        }
+
+        // 首页加载更多（HomeScreen 无分页入口，浮层药丸接 api hasMore）：
+        // 只在首页且还有下一页时出现，位于迷你播放器/底栏上方。
+        AnimatedVisibility(
+            visible = route == Route.Home && homeHasMore && albums.isNotEmpty(),
+            modifier = Modifier.align(Alignment.BottomCenter)
+                .padding(bottom = bottomOverlayHeight + 2.dp),
+            enter = slideInVertically(XmlyMotion.entrance()) { it / 2 } +
+                fadeIn(XmlyMotion.fadeInSpec()),
+            exit = slideOutVertically(XmlyMotion.pop()) { it / 2 } +
+                fadeOut(XmlyMotion.fadeOutSpec()),
+        ) {
+            GlassBar(backdrop = backdrop, contentPadding = 6.dp) {
+                Text(
+                    if (homeLoadMoreLoading) "加载中…" else "加载更多",
+                    fontSize = 13.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = if (homeLoadMoreLoading) {
+                        XmlyColors.TextSecondary
+                    } else XmlyColors.AccentDeep,
+                    modifier = Modifier
+                        .pressClickable(scale = 0.94f) { loadMoreHome() }
+                        .padding(horizontal = 18.dp, vertical = 8.dp),
+                )
+            }
+        }
+
+        // 全局错误提示条：播放/缓存/补队列失败在当前页顶部可见，4 秒自动消失。
+        AnimatedVisibility(
+            visible = globalMessage != null,
+            modifier = Modifier.align(Alignment.TopCenter),
+            enter = slideInVertically(XmlyMotion.entrance()) { -it } +
+                fadeIn(XmlyMotion.fadeInSpec()),
+            exit = slideOutVertically(XmlyMotion.pop()) { -it } +
+                fadeOut(XmlyMotion.fadeOutSpec()),
+        ) {
+            Box(
+                modifier = Modifier
+                    .statusBarsPadding()
+                    .padding(horizontal = 20.dp, vertical = 12.dp)
+                    .shadow(
+                        14.dp, RoundedCornerShape(16.dp), clip = false,
+                        ambientColor = XmlyColors.Shadow.copy(alpha = 0.20f),
+                        spotColor = XmlyColors.Shadow.copy(alpha = 0.26f),
+                    )
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(XmlyColors.InverseBg)
+                    .clickable { globalMessage = null }
+                    .padding(horizontal = 16.dp, vertical = 12.dp),
+            ) {
+                Text(
+                    globalMessage.orEmpty(),
+                    fontSize = 13.5.sp,
+                    lineHeight = 19.sp,
+                    color = XmlyColors.InverseFg,
+                )
+            }
         }
 
         // 在线更新：启动检查服务器新版，有新版弹窗下载安装（最外层盖住底栏）

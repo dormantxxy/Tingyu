@@ -54,8 +54,8 @@ import top.yukonga.miuix.kmp.icon.extended.ExpandMore
 /**
  * 关于页（2026-12-26 lin 要求仿 bdFun 关于页）：
  * 大图标 + 版本居中，下接开发者 / 版本信息 / 关于分组卡片。
- * 开发者「做良好市民」（头像点击跳酷安主页）、协作者奶蛙；项目暂未公开，
- * 不编造 GitHub/QQ 群地址，项目地址行如实标注暂未公开。
+ * 开发者「做良好市民」（头像点击跳酷安主页）、协作者奶蛙；
+ * 项目地址为公开 GitHub 仓库，点击跳转。
  * 检查更新、帮助与反馈、引用致谢均为可点行（展开或回调），
  * 不放点了没反应的假入口。
  */
@@ -70,6 +70,7 @@ fun AboutScreen(
     bottomInset: androidx.compose.ui.unit.Dp = 190.dp,
     onBack: () -> Unit,
 ) {
+    val context = LocalContext.current
     var showCredits by remember { mutableStateOf(false) }
     var showIntro by remember { mutableStateOf(false) }
 
@@ -113,7 +114,7 @@ fun AboutScreen(
         )
         Spacer(Modifier.height(8.dp))
         Text(
-            "轻快地听，别的都别管",
+            "一个简洁的音频播放器",
             style = XmlyType.Meta, color = XmlyColors.TextTertiary,
             modifier = Modifier.align(Alignment.CenterHorizontally),
         )
@@ -199,8 +200,14 @@ fun AboutScreen(
                 }
             }
             AboutDivider()
-            // 项目暂未公开：如实标注，不编造仓库地址
-            AboutValueRow("项目地址", "暂未公开 · 学习测试项目")
+            AboutLinkRow("项目地址", "github.com/xxhh445/Tingyu") {
+                runCatching {
+                    context.startActivity(
+                        Intent(Intent.ACTION_VIEW,
+                            Uri.parse("https://github.com/xxhh445/Tingyu"))
+                    )
+                }
+            }
         }
         Spacer(Modifier.height(28.dp))
 

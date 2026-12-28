@@ -55,12 +55,18 @@ class BasicFunctionTest {
         val store = HistoryStore(context)
         store.clear()
         store.record(track(2), "专辑", null, positionMs = 600_000)
-        // 云端旧断点不能把本机更远断点盖回去
-        store.recordCloud(track(2), "专辑", null, positionMs = 120_000)
+        // 云端旧会话（时间更早）不能把本机新进度盖回去，哪怕位置更靠前
+        store.recordCloud(
+            track(2), "专辑", null, positionMs = 120_000,
+            startedAtMs = System.currentTimeMillis() - 60_000,
+        )
         assertEquals(600_000L, store.positionFor(2))
-        // 云端更远时采用云端
-        store.recordCloud(track(2), "专辑", null, positionMs = 700_000)
-        assertEquals(700_000L, store.positionFor(2))
+        // 云端新会话（官方 App 倒回去重听，位置更靠前）按时间覆盖，不取 max
+        store.recordCloud(
+            track(2), "专辑", null, positionMs = 120_000,
+            startedAtMs = System.currentTimeMillis() + 60_000,
+        )
+        assertEquals(120_000L, store.positionFor(2))
         // 显式拖回开头必须落盘
         store.updatePosition(2, 0)
         assertEquals(0L, store.positionFor(2))
@@ -80,8 +86,10 @@ class BasicFunctionTest {
             CloudHistoryItem(track(4), "专辑", null, 60, 1_700_000_100_000, "今天"),
         )
         store.mergeCloud(cloud)
-        // 同集取较远云端断点；专辑页直接点集也能续播
-        assertEquals(474_000L, store.positionFor(3))
+        // 本机记录比云端会话新：以本机断点为准，不取较远的旧云端
+        // 断点（2026-12-28 修正，倒回去重听要延续新位置）；
+        // 云端独有记录照常导入，专辑页直接点集也能续播。
+        assertEquals(100_000L, store.positionFor(3))
         assertEquals(60_000L, store.positionFor(4))
         // 云端缓存：新实例（模拟更新后重开）能读回上次同步结果
         store.saveCloudHistory(cloud)

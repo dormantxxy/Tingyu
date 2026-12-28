@@ -173,16 +173,19 @@ class PlayerQueueTest {
 
     @Test
     fun resumeNormalizationAndToggleTarget() {
-        // 贴近结尾视为听完；历史小断点不续播；显式位置照用
-        assertEquals(0L, PlayerController.normalizeResume(1_195_000, 1_200_000, false))
+        // 贴近结尾 3 秒内视为听完；结尾前 5 秒暂停仍续播
+        assertEquals(0L, PlayerController.normalizeResume(1_198_000, 1_200_000, false))
+        assertEquals(1_195_000L, PlayerController.normalizeResume(1_195_000, 1_200_000, false))
         assertEquals(0L, PlayerController.normalizeResume(3_000, 1_200_000, false))
         assertEquals(3_000L, PlayerController.normalizeResume(3_000, 1_200_000, true))
         assertEquals(474_000L, PlayerController.normalizeResume(474_000, 1_200_000, false))
         // 播放器停在开头 + 有断点 -> 点播放先跳断点
         assertEquals(474_000L, PlayerController.toggleResumeTarget(0, 474_000, 1_200_000))
-        // 已在断点附近/已播过开头 -> 不跳，避免打断正常暂停续播
+        // 已在断点附近/已播过断点 -> 不跳；停在 60 秒而断点在
+        // 474 秒仍要跳回断点（旧版只认开头 5 秒内，续不回去）
         assertEquals(null, PlayerController.toggleResumeTarget(474_000, 474_000, 1_200_000))
-        assertEquals(null, PlayerController.toggleResumeTarget(60_000, 474_000, 1_200_000))
+        assertEquals(474_000L, PlayerController.toggleResumeTarget(60_000, 474_000, 1_200_000))
+        assertEquals(null, PlayerController.toggleResumeTarget(500_000, 474_000, 1_200_000))
         assertEquals(null, PlayerController.toggleResumeTarget(0, 0, 1_200_000))
     }
 }

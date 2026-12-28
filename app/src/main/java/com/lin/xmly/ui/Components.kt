@@ -11,7 +11,7 @@ import androidx.compose.animation.core.tween
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.foundation.gestures.awaitFirstDown
-import androidx.compose.foundation.gestures.drag
+import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.foundation.Canvas
@@ -36,6 +36,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -81,7 +82,11 @@ import java.net.URL
  */
 internal var forceGlassFallback = false
 
-/** 按压回弹：HyperOS 式轻缩放（0.97）+ 弹簧，不用系统水波纹。 */
+/**
+ * 按压回弹：HyperOS 式轻缩放（0.97）+ 弹簧，不用系统水波纹。
+ * 同一组件实例约 300ms 防抖：双击返回不连退两页、缓存键连点不误取消；
+ * 防抖只认本实例，播放页上下集等不同格子连点互不影响。
+ */
 @Composable
 fun Modifier.pressClickable(scale: Float = 0.97f, onClick: () -> Unit): Modifier {
     val interaction = remember { MutableInteractionSource() }
@@ -91,9 +96,16 @@ fun Modifier.pressClickable(scale: Float = 0.97f, onClick: () -> Unit): Modifier
         animationSpec = XmlyMotion.press(),
         label = "pressScale",
     )
+    val lastClickAtMs = remember { mutableLongStateOf(0L) }
+    val currentOnClick by rememberUpdatedState(onClick)
     return this
         .graphicsLayer { scaleX = s; scaleY = s }
-        .clickable(interactionSource = interaction, indication = null) { onClick() }
+        .clickable(interactionSource = interaction, indication = null) {
+            val now = System.currentTimeMillis()
+            if (now - lastClickAtMs.longValue < 300L) return@clickable
+            lastClickAtMs.longValue = now
+            currentOnClick()
+        }
 }
 
 /** 极简图片加载（轻量，不引 Coil）：字节上限 LRU + 失败负缓存。 */
@@ -559,18 +571,42 @@ private fun Modifier.pointerInputSeek(
             while (true) {
                 val down = awaitFirstDown(requireUnconsumed = false)
                 if (size.width <= 0) continue
-                var fraction = (down.position.x / size.width).coerceIn(0f, 1f)
+                down.consume()
+                // 点按 seek：旧实现靠 drag()，抬手前没拖过 touchSlop 时
+                // drag 返回 false 只走 cancel，点按永远不生效。改为自己
+                // 跟事件：未拖动（位移 < touchSlop）抬手用 down 位置
+                // commit；拖动过用抬手位置 commit；手势被取消才 cancel。
+                val downFraction = (down.position.x / size.width).coerceIn(0f, 1f)
+                var fraction = downFraction
+                var dragged = false
                 preview(fraction)
                 var committed = false
                 try {
-                    val completed = drag(down.id) { change ->
-                        fraction = (change.position.x / size.width).coerceIn(0f, 1f)
-                        preview(fraction)
-                        change.consume()
-                    }
-                    if (completed) {
-                        commit(fraction)
-                        committed = true
+                    while (true) {
+                        val event = awaitPointerEvent()
+                        val change = event.changes.firstOrNull { it.id == down.id }
+                            ?: break
+                        // 按下后 pressed 变 false = 抬手或手势被取消，
+                        // 再用 event.type 区分：Release 才 commit
+                        if (!change.pressed) {
+                            if (event.type == PointerEventType.Release) {
+                                commit(
+                                    if (dragged) {
+                                        (change.position.x / size.width).coerceIn(0f, 1f)
+                                    } else downFraction
+                                )
+                                committed = true
+                            }
+                            break
+                        }
+                        if (change.pressed) {
+                            if (kotlin.math.abs(change.position.x - down.position.x) >
+                                viewConfiguration.touchSlop
+                            ) dragged = true
+                            fraction = (change.position.x / size.width).coerceIn(0f, 1f)
+                            preview(fraction)
+                            change.consume()
+                        }
                     }
                 } finally {
                     if (!committed) cancel()

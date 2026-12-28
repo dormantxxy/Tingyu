@@ -28,12 +28,19 @@ class SettingsStore(context: Context) {
      * 复现一次，提交反馈自动附带本次日志（DiagnosticsLog）。
      */
     var diagnosticsLogEnabled: Boolean
-        get() = prefs.getBoolean(KEY_DIAGNOSTICS_LOG, false)
-        set(value) = prefs.edit().putBoolean(KEY_DIAGNOSTICS_LOG, value).apply()
+        // 类型损坏（旧版本/备份恢复写错类型）时回默认值，不崩启动。
+        get() = runCatching { prefs.getBoolean(KEY_DIAGNOSTICS_LOG, false) }
+            .getOrDefault(false)
+        set(value) {
+            // 关键键 commit：开关刚打开进程就被杀也不能丢（复现 Bug 靠它）。
+            prefs.edit().putBoolean(KEY_DIAGNOSTICS_LOG, value).commit()
+        }
 
     /** Bug 反馈草稿：输入即存本机，提交成功后清空，失败保留重试。 */
-    val feedbackDraft: String get() = prefs.getString(KEY_FEEDBACK, "").orEmpty()
-    val feedbackSavedAtMs: Long get() = prefs.getLong(KEY_FEEDBACK_AT, 0L)
+    val feedbackDraft: String
+        get() = runCatching { prefs.getString(KEY_FEEDBACK, "") }.getOrNull().orEmpty()
+    val feedbackSavedAtMs: Long
+        get() = runCatching { prefs.getLong(KEY_FEEDBACK_AT, 0L) }.getOrDefault(0L)
 
     fun saveFeedback(text: String) {
         prefs.edit()
@@ -49,9 +56,13 @@ class SettingsStore(context: Context) {
      */
     val feedbackInstallId: String
         get() {
-            prefs.getString(KEY_FEEDBACK_INSTALL, null)?.let { return it }
+            val existing = runCatching { prefs.getString(KEY_FEEDBACK_INSTALL, null) }
+                .getOrNull()
+            if (!existing.isNullOrBlank()) return existing
             val id = java.util.UUID.randomUUID().toString()
-            prefs.edit().putString(KEY_FEEDBACK_INSTALL, id).apply()
+            // 关键键 commit：生成后立刻同步落盘，避免进程被杀后换一个 ID、
+            // 使用人数统计把同一台机器算成两个人。
+            prefs.edit().putString(KEY_FEEDBACK_INSTALL, id).commit()
             return id
         }
 

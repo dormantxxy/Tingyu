@@ -116,10 +116,41 @@ object TingyuUpdate {
             versionName = o.optString("version_name", ""),
             apkUrl = BASE + apkPath,
             changelog = o.optString("changelog", ""),
-            force = o.optBoolean("force", false),
+            force = parseForce(o),
             sha256 = sha,
             sizeBytes = size,
         )
+    }
+
+    /** force 宽容解析：清单偶尔写 1/"true" 时 optBoolean 会误判为非强制。 */
+    internal fun parseForce(o: JSONObject): Boolean = when (val v = o.opt("force")) {
+        null -> false
+        is Boolean -> v
+        is Number -> v.toDouble() != 0.0
+        is String -> v.trim().lowercase() in setOf("true", "1", "yes")
+        else -> false
+    }
+
+    /**
+     * cache/updates 里该清的旧包：只认 tingyu-<code>.apk(.part)，
+     * keepVersionCode 为当前最新版时保留它（含下载中的 .part），
+     * 为 null 表示已是最新、无包需要保留，匹配的全部清。
+     * 其它文件一律不动。
+     */
+    internal fun staleApkFiles(files: List<File>, keepVersionCode: Int?): List<File> =
+        files.filter { file ->
+            val code = Regex("""tingyu-(\d+)\.apk(\.part)?""")
+                .matchEntire(file.name)?.groupValues?.get(1)?.toIntOrNull()
+            code != null && code != keepVersionCode
+        }
+
+    /** 清理非当前版本旧包（检查更新路径顺手做，失败静默不打扰）。 */
+    fun cleanupStaleApks(context: Context, keepVersionCode: Int?) {
+        runCatching {
+            val dir = File(context.cacheDir, "updates")
+            val files = dir.listFiles()?.toList().orEmpty()
+            staleApkFiles(files, keepVersionCode).forEach { it.delete() }
+        }
     }
 
     fun installedVersionCode(context: Context): Long = runCatching {
@@ -148,14 +179,14 @@ object TingyuUpdate {
         File(File(context.cacheDir, "updates").apply { mkdirs() },
             "tingyu-${info.versionCode}.apk")
 
-    /** 已下载且 sha256 对得上就不用重下。 */
-    fun isDownloaded(context: Context, info: Info): Boolean {
+    /** 已下载且 sha256 对得上就不用重下。任何 IO 异常都当没下载，不崩。 */
+    fun isDownloaded(context: Context, info: Info): Boolean = runCatching {
         val file = apkFile(context, info)
-        if (!file.exists() || file.length() == 0L) return false
-        if (info.sizeBytes > 0 && file.length() != info.sizeBytes) return false
-        val expected = info.sha256 ?: return true
-        return sha256Of(file).equals(expected, ignoreCase = true)
-    }
+        if (!file.exists() || file.length() == 0L) return@runCatching false
+        if (info.sizeBytes > 0 && file.length() != info.sizeBytes) return@runCatching false
+        val expected = info.sha256 ?: return@runCatching true
+        sha256Of(file).equals(expected, ignoreCase = true)
+    }.getOrDefault(false)
 
     suspend fun download(
         context: Context,
@@ -265,13 +296,15 @@ object TingyuUpdate {
     private const val PREFS = "tingyu_update"
     private const val KEY_DISMISSED = "dismissed_version_code"
 
-    fun dismissedCode(context: Context): Int =
+    fun dismissedCode(context: Context): Int = runCatching {
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .getInt(KEY_DISMISSED, 0)
+    }.getOrDefault(0)
 
     fun recordDismissed(context: Context, versionCode: Int) {
+        // commit：点了「以后再说」立刻杀进程也不能丢记录反复弹。
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-            .edit().putInt(KEY_DISMISSED, versionCode).apply()
+            .edit().putInt(KEY_DISMISSED, versionCode).commit()
     }
 }
 
@@ -306,6 +339,18 @@ fun UpdateCheckOverlay(
             return@LaunchedEffect
         }
         val installed = installedVersionCode(context)
+        // 顺手清非当前版本旧包：有新版只留新版的包（推迟安装还要用），
+        // 已是最新则下载过的包都已无用、全清。放 IO 线程不卡启动。
+        withContext(Dispatchers.IO) {
+            TingyuUpdate.cleanupStaleApks(
+                context,
+                keepVersionCode = if (latest.versionCode > installed) {
+                    latest.versionCode
+                } else {
+                    null
+                },
+            )
+        }
         if (latest.versionCode <= installed) {
             if (manual) manualMessage = "已经是最新版本"
             return@LaunchedEffect

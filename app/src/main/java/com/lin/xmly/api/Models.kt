@@ -44,6 +44,42 @@ data class UserProfile(
     val vipExpireTime: Long,
 )
 
+/**
+ * 当前账号三态：未登录（无 Cookie / 401 / isNeedLogin）与接口异常
+ * （空 data、uid 不合法、网络/服务端错误）必须分开——旧 currentUser()
+ * 把两者都压成 null，界面会把「同步失败」误报成「登录失效」并清登录态。
+ */
+sealed interface CurrentUserResult {
+    data class LoggedIn(val profile: UserProfile) : CurrentUserResult
+    data object NotLoggedIn : CurrentUserResult
+    /** malformed=true 表示 ret 正常但 data 为空/uid 不合法（旧 currentUser 对此回 null）。 */
+    data class Error(
+        val message: String,
+        val ret: Int? = null,
+        val malformed: Boolean = false,
+    ) : CurrentUserResult
+}
+
+/**
+ * 带分页信息的一页结果。hasMore 以服务端 hasMore/total 为准，
+ * 缺失时按原始条数（rawCount，未过滤前）是否满页判断——绝不能用
+ * 过滤后条数判到底（被过滤掉的下架/无标题条目会让同步提前停）。
+ * total 为服务端给出的总数，接口没给时为 null。
+ */
+data class PagedResult<T>(
+    val items: List<T>,
+    val hasMore: Boolean,
+    val total: Int? = null,
+    val rawCount: Int = items.size,
+    val page: Int = 1,
+    val pageSize: Int = items.size,
+)
+
+typealias AlbumPage = PagedResult<Album>
+typealias TrackPage = PagedResult<Track>
+typealias AnchorPage = PagedResult<Anchor>
+typealias CloudHistoryPage = PagedResult<CloudHistoryItem>
+
 data class Anchor(
     val uid: Long,
     val nickname: String,
@@ -89,6 +125,13 @@ data class CommentPage(
     val comments: List<CommentItem>,
     val total: Int,
     val hasMore: Boolean,
+)
+
+/** 专辑曲目一页：hasMore 以服务端返回为准（实测每页上限 30 集）。 */
+data class AlbumTracksPage(
+    val tracks: List<Track>,
+    val hasMore: Boolean,
+    val pageSize: Int,
 )
 
 class ApiException(message: String, val ret: Int? = null) : Exception(message)

@@ -6,6 +6,7 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.ForwardingPlayer
+import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.datasource.DataSourceBitmapLoader
 import androidx.media3.datasource.DefaultHttpDataSource
@@ -15,9 +16,26 @@ import androidx.media3.session.MediaSession
 import androidx.media3.session.MediaSessionService
 import android.os.Handler
 import android.os.Looper
+import android.net.Uri
+import android.os.Bundle
+import androidx.media3.common.MediaItem
+import androidx.media3.common.MediaMetadata
 import com.lin.xmly.MainActivity
 import com.lin.xmly.api.Track
+import com.lin.xmly.api.XimalayaApi
+import com.lin.xmly.data.CookieStore
+import com.lin.xmly.data.DownloadStore
 import com.lin.xmly.data.HistoryStore
+import com.lin.xmly.data.PlaybackPrefs
+import com.lin.xmly.data.QueueKind
+import com.lin.xmly.data.QueueSnapshot
+import com.lin.xmly.data.QueueStore
+import com.lin.xmly.data.SettingsStore
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
 
 /**
  * Media3 后台播放服务。
@@ -34,6 +52,21 @@ class PlaybackService : MediaSessionService() {
     private var session: MediaSession? = null
     private var exoPlayer: ExoPlayer? = null
     private val historyStore by lazy { HistoryStore(this) }
+    private val queueStore by lazy { QueueStore(this) }
+    private val serviceScope = CoroutineScope(Dispatchers.Main + SupervisorJob())
+    private var advancing = false
+    /** 切集进行中又收到通知/耳机切集：累积 delta 不丢弃，完成后执行。 */
+    private var pendingDelta = 0
+    private var pendingAutoAdvance = false
+    /** 当前集由自动连播接上时剩余的跳集额度，流错误跳坏集用。 */
+    private var serviceAutoSkipRemaining = 0
+    /** 已重解析重试过的集（本地坏缓存/流过期各一次）。 */
+    private var localRetryTrackId: Long? = null
+    private var streamRetryTrackId: Long? = null
+    /** 切集前的快照：新集播坏且无路可走时回滚，不推进到坏集。 */
+    private var snapshotBeforeAdvance: QueueSnapshot? = null
+    /** 等真起播才记历史的集，快速连点切集不污染历史顺序。 */
+    private var pendingHistoryRecord: Triple<Track, String, String?>? = null
     private val handler = Handler(Looper.getMainLooper())
 
     // 进度保存不能只靠 Activity 的 PlayerController ticker：界面被系统
@@ -60,6 +93,46 @@ class PlaybackService : MediaSessionService() {
 
     private fun stopProgressSaver() {
         handler.removeCallbacks(saveProgress)
+    }
+
+    // 睡眠定时截止时间持久化在 PlaybackPrefs：UI 销毁/进程重启后
+    // 服务到点照样暂停。启动、起播、用户点播放时都检查一遍并
+    // 重新排程，避免只靠 UI 的协程（UI 没了就没人暂停）。
+    private val sleepPause = Runnable {
+        val player = exoPlayer ?: return@Runnable
+        if (PlaybackPrefs.sleepExpired(
+                PlaybackPrefs.loadSleepEndsAtMs(this),
+                System.currentTimeMillis(),
+            )
+        ) {
+            PlaybackPrefs.saveSleepEndsAtMs(this, 0L)
+            if (player.isPlaying || player.playWhenReady) {
+                player.pause()
+                persistPosition(durable = true)
+            }
+        }
+    }
+
+    /**
+     * 检查睡眠截止：未到期排程到点暂停；已到期且正在播（UI 死后
+     * 没人暂停）立刻暂停；已到期且没在播是过期残留，清掉。
+     * fromUserPlay=true 是用户刚按了播放：过期定时不拦这次播放。
+     */
+    private fun checkSleepDeadline(fromUserPlay: Boolean = false) {
+        val endsAt = PlaybackPrefs.loadSleepEndsAtMs(this)
+        handler.removeCallbacks(sleepPause)
+        if (endsAt <= 0) return
+        val now = System.currentTimeMillis()
+        if (endsAt > now) {
+            handler.postDelayed(sleepPause, endsAt - now)
+            return
+        }
+        PlaybackPrefs.saveSleepEndsAtMs(this, 0L)
+        val player = exoPlayer ?: return
+        if (!fromUserPlay && (player.isPlaying || player.playWhenReady)) {
+            player.pause()
+            persistPosition(durable = true)
+        }
     }
 
     private fun persistPosition(durable: Boolean) {
@@ -101,6 +174,18 @@ class PlaybackService : MediaSessionService() {
 
     override fun onCreate() {
         super.onCreate()
+        // 通知/超级岛切集在 UI 不在时走服务兜底（桥优先）。
+        PlayerQueueBridge.onNextFallback = { advanceFromSnapshot(1, autoAdvance = false) }
+        PlayerQueueBridge.onPrevFallback = { advanceFromSnapshot(-1, autoAdvance = false) }
+        PlayerQueueBridge.canNextFallback = {
+            val snap = queueStore.load()
+            snap != null && (snap.index + 1 < snap.tracks.size ||
+                (snap.hasMore && snap.queueKind == QueueKind.ALBUM &&
+                    snap.albumId > 0))
+        }
+        PlayerQueueBridge.canPrevFallback = {
+            (queueStore.load()?.index ?: 0) > 0
+        }
         setMediaNotificationProvider(HyperOsMediaNotificationProvider(this))
         val exoPlayer = ExoPlayer.Builder(this)
             .setHandleAudioBecomingNoisy(true)
@@ -116,10 +201,23 @@ class PlaybackService : MediaSessionService() {
             .setSeekForwardIncrementMs(15_000)
             .build()
         this.exoPlayer = exoPlayer
+        // 倍速冷启动恢复，服务先起播时也不是 1.0。
+        exoPlayer.setPlaybackSpeed(PlaybackPrefs.loadSpeed(this))
         exoPlayer.addListener(object : Player.Listener {
             override fun onIsPlayingChanged(isPlaying: Boolean) {
-                if (isPlaying) startProgressSaver()
-                else {
+                if (isPlaying) {
+                    startProgressSaver()
+                    checkSleepDeadline()
+                    // 真起播才记历史，快速连点切过的集不记。
+                    pendingHistoryRecord?.let { (track, albumTitle, cover) ->
+                        if (exoPlayer.currentMediaItem?.mediaId
+                                ?.toLongOrNull() == track.id
+                        ) {
+                            pendingHistoryRecord = null
+                            historyStore.record(track, albumTitle, cover)
+                        }
+                    }
+                } else {
                     stopProgressSaver()
                     persistPosition(durable = true)
                 }
@@ -134,13 +232,30 @@ class PlaybackService : MediaSessionService() {
                 )
             }
             override fun onPlaybackStateChanged(state: Int) {
+                if (state == Player.STATE_READY) {
+                    localRetryTrackId = null
+                    streamRetryTrackId = null
+                    snapshotBeforeAdvance = null
+                }
                 if (state == Player.STATE_ENDED) {
                     stopProgressSaver()
                     persistPosition(durable = true)
+                    // UI 还在时 PlayerController 监听器接下一集；UI 已被
+                    // 回收/划掉时桥为空，服务按落盘队列快照自己接，
+                    // 否则后台播完一集就停（「无法下一曲」）。
+                    if (PlayerQueueBridge.onNext == null) {
+                        advanceFromSnapshot(delta = 1, autoAdvance = true)
+                    }
                 }
             }
+            override fun onPlayerError(error: PlaybackException) {
+                // UI 在时 PlayerController 处理重试/跳集，服务不抢；
+                // UI 不在时服务自己自愈，别停在坏集上整夜。
+                if (PlayerQueueBridge.onNext != null) return
+                handleServicePlayerError(error)
+            }
         })
-        val player = QueueForwardingPlayer(exoPlayer)
+        val player = QueueForwardingPlayer(exoPlayer) { onPlayRequested() }
         val sessionActivity = PendingIntent.getActivity(
             this,
             0,
@@ -170,6 +285,299 @@ class PlaybackService : MediaSessionService() {
             .setSessionActivity(sessionActivity)
             .setBitmapLoader(bitmapLoader)
             .build()
+        // 服务启动时检查睡眠截止（进程被杀重开后接着执行）。
+        checkSleepDeadline()
+    }
+
+    /**
+     * 通知/耳机/超级岛点播放：ENDED 态直接 play() 无反应，先回
+     * 开头重播；出错态重解析地址重试；其余正常 play。
+     * 返回 true 表示已处理，ForwardingPlayer 不再默认 play。
+     */
+    private fun onPlayRequested(): Boolean {
+        val player = exoPlayer ?: return false
+        checkSleepDeadline(fromUserPlay = true)
+        return when {
+            player.playbackState == Player.STATE_ENDED -> {
+                player.seekTo(0)
+                player.play()
+                true
+            }
+            player.playerError != null -> {
+                // UI 在时交给 PlayerController 的 retry 逻辑更全
+                // （断点/意图都在那边），服务只兜底 UI 不在的情况。
+                if (PlayerQueueBridge.onNext != null) false
+                else retryCurrentTrack(deleteLocalCache = false)
+            }
+            player.playbackState == Player.STATE_IDLE &&
+                player.currentMediaItem != null -> {
+                player.prepare()
+                player.play()
+                true
+            }
+            else -> false
+        }
+    }
+
+    /**
+     * UI 不在时的播放错误自愈：
+     * - 本地缓存损坏：删缓存改在线地址重试一次；
+     * - 流地址过期（403/404）：重解析一次；
+     * - 自动连播仍失败且是单集问题：跳过坏集（最多 5 集），
+     *   快照不推进到坏集；
+     * - 其余停下，并把快照回滚到切集前，不停在坏集上。
+     */
+    private fun handleServicePlayerError(error: PlaybackException) {
+        val player = exoPlayer ?: return
+        val trackId = player.currentMediaItem?.mediaId?.toLongOrNull()
+        val scheme = player.currentMediaItem?.localConfiguration?.uri?.scheme
+        if (trackId != null && scheme == "file" && localRetryTrackId != trackId) {
+            localRetryTrackId = trackId
+            if (retryCurrentTrack(deleteLocalCache = true)) return
+        }
+        if (trackId != null && PlayerController.isStreamExpiredError(error) &&
+            streamRetryTrackId != trackId
+        ) {
+            streamRetryTrackId = trackId
+            if (retryCurrentTrack(deleteLocalCache = false)) return
+        }
+        if (serviceAutoSkipRemaining > 0 &&
+            PlayerController.isPerTrackPlaybackError(error)
+        ) {
+            val snap = queueStore.load()
+            val badIndex = snap?.tracks?.indexOfFirst { it.id == trackId }
+                ?.takeIf { it >= 0 } ?: snap?.index
+            if (snap != null && badIndex != null) {
+                // 从坏集往后跳，但快照先回滚到切集前的好集，
+                // 跳成功后 advanceFromSnapshot 再推进到新集。
+                revertSnapshotIfBad(trackId)
+                advanceFromSnapshot(
+                    1, autoAdvance = true,
+                    skipsLeft = serviceAutoSkipRemaining - 1,
+                    fromIndex = badIndex,
+                )
+                return
+            }
+        }
+        player.playWhenReady = false
+        revertSnapshotIfBad(trackId)
+    }
+
+    /** 快照当前集是坏集时回滚到切集前的快照。 */
+    private fun revertSnapshotIfBad(badTrackId: Long?) {
+        val before = snapshotBeforeAdvance ?: return
+        val snap = queueStore.load() ?: return
+        if (badTrackId != null && snap.current?.id == badTrackId &&
+            before.current?.id != badTrackId
+        ) {
+            queueStore.save(before, durable = true)
+        }
+        snapshotBeforeAdvance = null
+    }
+
+    /**
+     * 重解析当前集地址并从原位置重试。deleteLocalCache 时先删
+     * 本地缓存强制走在线。返回是否已发起重试。
+     */
+    private fun retryCurrentTrack(deleteLocalCache: Boolean): Boolean {
+        val player = exoPlayer ?: return false
+        if (advancing) return false
+        val snap = queueStore.load() ?: return false
+        val trackId = player.currentMediaItem?.mediaId?.toLongOrNull()
+            ?: return false
+        val index = snap.tracks.indexOfFirst { it.id == trackId }
+            .takeIf { it >= 0 } ?: return false
+        val track = snap.tracks[index]
+        val resume = player.currentPosition.coerceAtLeast(0)
+        advancing = true
+        serviceScope.launch {
+            try {
+                val settings = SettingsStore(this@PlaybackService)
+                val downloadStore = DownloadStore(
+                    this@PlaybackService, qualityProvider = { settings.quality },
+                )
+                if (deleteLocalCache) downloadStore.delete(track.id)
+                val api = XimalayaApi(
+                    cookieProvider = { CookieStore(this@PlaybackService).cookie },
+                    qualityProvider = { settings.quality },
+                )
+                val url = try {
+                    if (deleteLocalCache) api.resolvePlayUrl(track)
+                    else downloadStore.localUri(track.id)
+                        ?.takeIf { downloadStore.cachedQuality(track.id) == settings.quality }
+                        ?: api.resolvePlayUrl(track)
+                } catch (_: Exception) {
+                    player.playWhenReady = false
+                    revertSnapshotIfBad(track.id)
+                    return@launch
+                }
+                playResolvedTrack(snap, index, track, url, resume)
+            } finally {
+                advancing = false
+                consumePendingDelta()
+            }
+        }
+        return true
+    }
+
+    /** 把已解析地址的集装进播放器并起播，同步快照（commit）。 */
+    private fun playResolvedTrack(
+        snap: QueueSnapshot, index: Int, track: Track, url: String, resumeMs: Long,
+    ) {
+        val player = exoPlayer ?: return
+        val albumTitle = track.albumTitle?.takeIf { it.isNotBlank() }
+            ?: snap.albumTitle
+        val cover = track.coverUrl?.takeIf { it.isNotBlank() } ?: snap.coverUrl
+        val item = MediaItem.Builder()
+            .setUri(url)
+            .setMediaId(track.id.toString())
+            .setMediaMetadata(
+                MediaMetadata.Builder()
+                    .setTitle(track.title)
+                    .setDisplayTitle(track.title)
+                    .setSubtitle(albumTitle.ifBlank { track.anchorName })
+                    .setArtist(track.anchorName ?: albumTitle.ifBlank { null })
+                    .setAlbumTitle(albumTitle.ifBlank { null })
+                    .setAlbumArtist(track.anchorName)
+                    .setArtworkUri(cover?.let { Uri.parse(it) })
+                    .setExtras(Bundle().apply {
+                        putLong("albumId", track.albumId)
+                        putInt("durationSec", track.durationSec)
+                    })
+                    .setIsPlayable(true)
+                    .build()
+            )
+            .build()
+        queueStore.save(snap.copy(index = index), durable = true)
+        // 历史等真起播再记（onIsPlayingChanged），快速连点不记中间集。
+        pendingHistoryRecord = Triple(track, albumTitle, cover)
+        player.setMediaItem(item, resumeMs)
+        player.setPlaybackSpeed(PlaybackPrefs.loadSpeed(this))
+        player.prepare()
+        player.play()
+        checkSleepDeadline()
+    }
+
+    /** 切集完成后执行排队的 delta（快速连点不丢）。 */
+    private fun consumePendingDelta() {
+        if (pendingDelta == 0) return
+        val delta = pendingDelta
+        val auto = pendingAutoAdvance
+        pendingDelta = 0
+        pendingAutoAdvance = false
+        advanceFromSnapshot(delta, autoAdvance = auto)
+    }
+
+    /**
+     * UI 不在时按队列快照切集：解析下一集地址（缓存优先、账号权限
+     * 内）、必要时拉专辑下一页、更新快照与历史。自动下一集撞上
+     * 付费/试听/下架集时最多跳 5 集，与 UI 层口径一致。
+     * 切集进行中再收到切集请求时累积 delta，完成后一并执行。
+     */
+    private fun advanceFromSnapshot(
+        delta: Int, autoAdvance: Boolean, skipsLeft: Int = 5,
+        fromIndex: Int? = null,
+    ) {
+        if (advancing) {
+            pendingDelta = accumulateDelta(pendingDelta, delta)
+            pendingAutoAdvance = pendingAutoAdvance || autoAdvance
+            return
+        }
+        val player = exoPlayer ?: return
+        var snap = queueStore.load() ?: return
+        val currentId = player.currentMediaItem?.mediaId?.toLongOrNull()
+        // 跳过付费集时播放器还停在上一集，必须以被跳集为基准往后，
+        // 不能按播放器当前集重算（会反复撞同一集）。
+        val baseIndex = fromIndex ?: snap.tracks.indexOfFirst { it.id == currentId }
+            .takeIf { it >= 0 } ?: snap.index
+        if (snapshotBeforeAdvance == null) snapshotBeforeAdvance = snap
+        advancing = true
+        serviceScope.launch {
+            var handedOff = false
+            try {
+                var target = baseIndex + delta
+                // 目标超出已加载队列且还有分页：逐页补到目标集为止
+                // （快速连点 delta>1 时一页可能不够）。快照的
+                // nextPage 已按窗口末尾对齐，补页不跳集。
+                var pagesFetched = 0
+                while (target >= snap.tracks.size && delta > 0 &&
+                    snap.hasMore && snap.queueKind == QueueKind.ALBUM &&
+                    snap.albumId > 0 && pagesFetched < 10
+                ) {
+                    pagesFetched++
+                    val settings = SettingsStore(this@PlaybackService)
+                    val api = XimalayaApi(
+                        cookieProvider = { CookieStore(this@PlaybackService).cookie },
+                        qualityProvider = { settings.quality },
+                    )
+                    val page = runCatching {
+                        api.albumTracksPage(snap.albumId, page = snap.nextPage)
+                    }.getOrNull()
+                    if (page == null || page.tracks.isEmpty()) break
+                    val merged = (snap.tracks + page.tracks).distinctBy { it.id }
+                    if (merged.size == snap.tracks.size && !page.hasMore) break
+                    snap = snap.copy(
+                        tracks = merged, hasMore = page.hasMore,
+                        nextPage = snap.nextPage + 1,
+                    )
+                    target = baseIndex + delta
+                    if (!page.hasMore) break
+                }
+                val track = snap.tracks.getOrNull(target)
+                if (track == null) {
+                    if (autoAdvance) player.playWhenReady = false
+                    snapshotBeforeAdvance = null
+                    return@launch
+                }
+                val settings = SettingsStore(this@PlaybackService)
+                val cookieStore = CookieStore(this@PlaybackService)
+                val downloadStore = DownloadStore(
+                    this@PlaybackService, qualityProvider = { settings.quality },
+                )
+                val api = XimalayaApi(
+                    cookieProvider = { cookieStore.cookie },
+                    qualityProvider = { settings.quality },
+                )
+                val url = try {
+                    val local = downloadStore.localUri(track.id)
+                    when {
+                        local == null -> api.resolvePlayUrl(track)
+                        downloadStore.cachedQuality(track.id) == settings.quality -> local
+                        else -> try {
+                            api.resolvePlayUrl(track)
+                        } catch (_: Exception) {
+                            local
+                        }
+                    }
+                } catch (e: Exception) {
+                    if (autoAdvance && skipsLeft > 0 &&
+                        PlayerController.isPerTrackBlock(e.message.orEmpty())
+                    ) {
+                        // 不把快照推进到付费集：只以它为基准往后跳
+                        //（含拉下一页），成功起播后才落新集快照。
+                        advancing = false
+                        handedOff = true
+                        advanceFromSnapshot(
+                            1, autoAdvance = true, skipsLeft = skipsLeft - 1,
+                            fromIndex = target,
+                        )
+                    } else {
+                        player.playWhenReady = false
+                        snapshotBeforeAdvance = null
+                    }
+                    return@launch
+                }
+                serviceAutoSkipRemaining = if (autoAdvance) skipsLeft else 0
+                val resume = if (delta > 0 && autoAdvance) 0L
+                    else historyStore.positionFor(track.id)
+                playResolvedTrack(snap, target, track, url, resume)
+            } finally {
+                if (!handedOff) {
+                    advancing = false
+                    consumePendingDelta()
+                }
+            }
+        }
     }
 
     override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaSession? = session
@@ -182,7 +590,13 @@ class PlaybackService : MediaSessionService() {
     }
 
     override fun onDestroy() {
+        PlayerQueueBridge.onNextFallback = null
+        PlayerQueueBridge.onPrevFallback = null
+        PlayerQueueBridge.canNextFallback = null
+        PlayerQueueBridge.canPrevFallback = null
+        serviceScope.cancel()
         handler.removeCallbacks(saveProgress)
+        handler.removeCallbacks(sleepPause)
         persistPosition(durable = true)
         session?.run {
             player.release()
@@ -193,12 +607,21 @@ class PlaybackService : MediaSessionService() {
     }
 }
 
+/** 快速连点切集的 delta 累积，钳制防连点几十下跳太远。 */
+internal fun accumulateDelta(current: Int, delta: Int): Int =
+    (current + delta).coerceIn(-20, 20)
+
 /** UI 队列与播放服务的桥：系统媒体控件切集时回调 PlayerController。 */
 object PlayerQueueBridge {
     @Volatile var onNext: (() -> Unit)? = null
     @Volatile var onPrev: (() -> Unit)? = null
     @Volatile var canNext: (() -> Boolean)? = null
     @Volatile var canPrev: (() -> Boolean)? = null
+    /** UI 不在时服务按队列快照切集的兜底（桥为空才用）。 */
+    @Volatile var onNextFallback: (() -> Unit)? = null
+    @Volatile var onPrevFallback: (() -> Unit)? = null
+    @Volatile var canNextFallback: (() -> Boolean)? = null
+    @Volatile var canPrevFallback: (() -> Boolean)? = null
 }
 
 /**
@@ -206,7 +629,15 @@ object PlayerQueueBridge {
  * 不包装的话通知/超级岛/锁屏的上一集下一集是灰的或点了没反应。
  */
 @UnstableApi
-private class QueueForwardingPlayer(player: Player) : ForwardingPlayer(player) {
+private class QueueForwardingPlayer(
+    player: Player,
+    private val onPlayRequested: () -> Boolean,
+) : ForwardingPlayer(player) {
+    override fun play() {
+        // ENDED/出错态先经服务处理（回开头/重解析），其余默认。
+        if (!onPlayRequested()) super.play()
+    }
+
     override fun getAvailableCommands(): Player.Commands =
         super.getAvailableCommands().buildUpon()
             .add(Player.COMMAND_SEEK_TO_NEXT)
@@ -218,21 +649,33 @@ private class QueueForwardingPlayer(player: Player) : ForwardingPlayer(player) {
     override fun isCommandAvailable(command: Int): Boolean = when (command) {
         Player.COMMAND_SEEK_TO_NEXT,
         Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM ->
-            PlayerQueueBridge.canNext?.invoke() ?: super.isCommandAvailable(command)
+            PlayerQueueBridge.canNext?.invoke()
+                ?: PlayerQueueBridge.canNextFallback?.invoke()
+                ?: super.isCommandAvailable(command)
         Player.COMMAND_SEEK_TO_PREVIOUS,
         Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM ->
-            PlayerQueueBridge.canPrev?.invoke() ?: super.isCommandAvailable(command)
+            PlayerQueueBridge.canPrev?.invoke()
+                ?: PlayerQueueBridge.canPrevFallback?.invoke()
+                ?: super.isCommandAvailable(command)
         else -> super.isCommandAvailable(command)
     }
 
     override fun hasNextMediaItem(): Boolean =
-        PlayerQueueBridge.canNext?.invoke() ?: super.hasNextMediaItem()
+        PlayerQueueBridge.canNext?.invoke()
+            ?: PlayerQueueBridge.canNextFallback?.invoke()
+            ?: super.hasNextMediaItem()
 
     override fun hasPreviousMediaItem(): Boolean =
-        PlayerQueueBridge.canPrev?.invoke() ?: super.hasPreviousMediaItem()
+        PlayerQueueBridge.canPrev?.invoke()
+            ?: PlayerQueueBridge.canPrevFallback?.invoke()
+            ?: super.hasPreviousMediaItem()
 
-    override fun seekToNext() { PlayerQueueBridge.onNext?.invoke() }
-    override fun seekToNextMediaItem() { PlayerQueueBridge.onNext?.invoke() }
-    override fun seekToPrevious() { PlayerQueueBridge.onPrev?.invoke() }
-    override fun seekToPreviousMediaItem() { PlayerQueueBridge.onPrev?.invoke() }
+    override fun seekToNext() {
+        (PlayerQueueBridge.onNext ?: PlayerQueueBridge.onNextFallback)?.invoke()
+    }
+    override fun seekToNextMediaItem() = seekToNext()
+    override fun seekToPrevious() {
+        (PlayerQueueBridge.onPrev ?: PlayerQueueBridge.onPrevFallback)?.invoke()
+    }
+    override fun seekToPreviousMediaItem() = seekToPrevious()
 }

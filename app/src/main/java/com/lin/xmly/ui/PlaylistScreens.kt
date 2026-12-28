@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -27,6 +28,7 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -35,6 +37,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
@@ -46,6 +49,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.lin.xmly.data.Playlist
+import kotlinx.coroutines.delay
 import top.yukonga.miuix.kmp.basic.Icon
 import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.icon.MiuixIcons
@@ -65,6 +69,19 @@ fun PlaylistSection(
 ) {
     var creating by remember { mutableStateOf(false) }
     var nameDraft by remember { mutableStateOf("") }
+    var createError by remember { mutableStateOf<String?>(null) }
+    // 创建失败保留草稿：onCreate 无返回值，已知失败只有列表达上限
+    // （PlaylistStore 50 个），提交前预检，失败不关表单不清草稿。
+    fun submitCreate() {
+        if (playlists.size >= 50) {
+            createError = "播放列表最多 50 个，先删掉不用的"
+            return
+        }
+        onCreate(nameDraft)
+        nameDraft = ""
+        creating = false
+        createError = null
+    }
     Row(verticalAlignment = Alignment.CenterVertically) {
         Column(Modifier.weight(1f)) {
             Text("播放列表", style = XmlyType.Section, color = XmlyColors.TextPrimary)
@@ -75,28 +92,27 @@ fun PlaylistSection(
                 style = XmlyType.Caption, color = XmlyColors.TextTertiary,
             )
         }
-        SmallPill(if (creating) "取消" else "＋ 新建") { creating = !creating }
+        SmallPill(if (creating) "取消" else "＋ 新建") {
+            creating = !creating
+            createError = null
+        }
     }
     if (creating) {
         Spacer(Modifier.height(12.dp))
         Row(verticalAlignment = Alignment.CenterVertically) {
             NameInput(
                 value = nameDraft,
-                onValueChange = { nameDraft = it },
+                onValueChange = { nameDraft = it; createError = null },
                 placeholder = "列表名字，如 睡前听",
                 modifier = Modifier.weight(1f),
-                onDone = {
-                    onCreate(nameDraft)
-                    nameDraft = ""
-                    creating = false
-                },
+                onDone = { submitCreate() },
             )
             Spacer(Modifier.width(10.dp))
-            SmallPill("创建", accent = true) {
-                onCreate(nameDraft)
-                nameDraft = ""
-                creating = false
-            }
+            SmallPill("创建", accent = true) { submitCreate() }
+        }
+        createError?.let {
+            Spacer(Modifier.height(8.dp))
+            Text(it, style = XmlyType.Meta, color = XmlyColors.Accent, lineHeight = 19.sp)
         }
     }
     if (playlists.isNotEmpty()) {
@@ -150,7 +166,22 @@ fun PlaylistDetailScreen(
 ) {
     var renaming by remember(playlist.id) { mutableStateOf(false) }
     var nameDraft by remember(playlist.id) { mutableStateOf(playlist.name) }
+    var renameError by remember(playlist.id) { mutableStateOf<String?>(null) }
     var confirmDelete by remember(playlist.id) { mutableStateOf(false) }
+    // 删除两段确认 4 秒不点自动取消，另有显式「取消」
+    LaunchedEffect(confirmDelete) {
+        if (confirmDelete) { delay(4_000); confirmDelete = false }
+    }
+    fun submitRename() {
+        if (nameDraft.isBlank()) {
+            // 空名不关编辑框，给提示，草稿保留
+            renameError = "名字不能为空"
+            return
+        }
+        onRename(nameDraft)
+        renaming = false
+        renameError = null
+    }
     Column(
         modifier = Modifier.fillMaxSize().statusBarsPadding()
             .padding(horizontal = XmlySpace.Page),
@@ -169,10 +200,18 @@ fun PlaylistDetailScreen(
             SmallPill(if (renaming) "取消" else "重命名") {
                 renaming = !renaming
                 nameDraft = playlist.name
+                renameError = null
             }
             Spacer(Modifier.width(8.dp))
+            if (confirmDelete) {
+                SmallPill("取消") { confirmDelete = false }
+                Spacer(Modifier.width(8.dp))
+            }
             SmallPill(if (confirmDelete) "确认删除" else "删除列表", accent = confirmDelete) {
-                if (confirmDelete) onDelete() else confirmDelete = true
+                if (confirmDelete) {
+                    confirmDelete = false
+                    onDelete()
+                } else confirmDelete = true
             }
         }
         Spacer(Modifier.height(18.dp))
@@ -180,19 +219,17 @@ fun PlaylistDetailScreen(
             Row(verticalAlignment = Alignment.CenterVertically) {
                 NameInput(
                     value = nameDraft,
-                    onValueChange = { nameDraft = it },
+                    onValueChange = { nameDraft = it; renameError = null },
                     placeholder = "列表名字",
                     modifier = Modifier.weight(1f),
-                    onDone = {
-                        if (nameDraft.isNotBlank()) onRename(nameDraft)
-                        renaming = false
-                    },
+                    onDone = { submitRename() },
                 )
                 Spacer(Modifier.width(10.dp))
-                SmallPill("保存", accent = true) {
-                    if (nameDraft.isNotBlank()) onRename(nameDraft)
-                    renaming = false
-                }
+                SmallPill("保存", accent = true) { submitRename() }
+            }
+            renameError?.let {
+                Spacer(Modifier.height(8.dp))
+                Text(it, style = XmlyType.Meta, color = XmlyColors.Accent)
             }
             Spacer(Modifier.height(14.dp))
         }
@@ -206,17 +243,24 @@ fun PlaylistDetailScreen(
         )
         Spacer(Modifier.height(18.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            // 空列表播放全部/随机置灰且不可点（随机需至少 2 集）：
+            // 不挂 pressClickable，点了连按压动画都没有
+            val playAllEnabled = playlist.items.isNotEmpty()
+            val shuffleEnabled = playlist.items.size > 1
             Row(
                 modifier = Modifier
-                    .shadow(14.dp, CircleShape, clip = false,
+                    .graphicsLayer { alpha = if (playAllEnabled) 1f else 0.45f }
+                    .shadow(if (playAllEnabled) 14.dp else 0.dp, CircleShape, clip = false,
                         ambientColor = XmlyColors.Accent.copy(alpha = 0.30f),
                         spotColor = XmlyColors.Accent.copy(alpha = 0.36f))
                     .clip(CircleShape)
                     .background(Brush.horizontalGradient(
                         listOf(Color(0xFFF97B4A), XmlyColors.AccentDeep)))
-                    .pressClickable(scale = 0.95f) {
-                        if (playlist.items.isNotEmpty()) onPlayAll(false)
-                    }
+                    .then(
+                        if (playAllEnabled) Modifier.pressClickable(scale = 0.95f) {
+                            onPlayAll(false)
+                        } else Modifier
+                    )
                     .padding(horizontal = 22.dp, vertical = 12.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
@@ -226,14 +270,19 @@ fun PlaylistDetailScreen(
                     fontWeight = FontWeight.SemiBold)
             }
             Box(
-                Modifier.clip(CircleShape).background(XmlyColors.ChipBg)
-                    .pressClickable(scale = 0.95f) {
-                        if (playlist.items.size > 1) onPlayAll(true)
-                    }
+                Modifier.graphicsLayer { alpha = if (shuffleEnabled) 1f else 0.45f }
+                    .clip(CircleShape).background(XmlyColors.ChipBg)
+                    .then(
+                        if (shuffleEnabled) Modifier.pressClickable(scale = 0.95f) {
+                            onPlayAll(true)
+                        } else Modifier
+                    )
                     .padding(horizontal = 20.dp, vertical = 12.dp),
             ) {
                 Text("随机播放", style = XmlyType.BodyRegular,
-                    fontWeight = FontWeight.SemiBold, color = XmlyColors.TextPrimary)
+                    fontWeight = FontWeight.SemiBold,
+                    color = if (shuffleEnabled) XmlyColors.TextPrimary
+                        else XmlyColors.TextTertiary)
             }
         }
         Spacer(Modifier.height(18.dp))
@@ -327,7 +376,9 @@ fun AddToPlaylistOverlay(
 ) {
     var nameDraft by remember { mutableStateOf("") }
     Box(
-        Modifier.fillMaxSize()
+        // imePadding：键盘弹起时弹层整体上移不被遮；卡片限高+可滚动，
+        // 列表多/小屏/键盘占高时新建输入与关闭钮都能滚到
+        Modifier.fillMaxSize().imePadding()
             .background(Color.Black.copy(alpha = 0.42f))
             .clickable(
                 interactionSource = remember { MutableInteractionSource() },
@@ -336,7 +387,8 @@ fun AddToPlaylistOverlay(
         contentAlignment = Alignment.Center,
     ) {
         Column(
-            Modifier.fillMaxWidth().padding(horizontal = 28.dp)
+            Modifier.fillMaxWidth().padding(horizontal = 28.dp, vertical = 24.dp)
+                .heightIn(max = 640.dp)
                 .shadow(24.dp, RoundedCornerShape(XmlyRadius.Card), clip = false,
                     ambientColor = XmlyColors.Shadow.copy(alpha = 0.18f),
                     spotColor = XmlyColors.Shadow.copy(alpha = 0.24f))
@@ -347,6 +399,7 @@ fun AddToPlaylistOverlay(
                     interactionSource = remember { MutableInteractionSource() },
                     indication = null,
                 ) { }
+                .verticalScroll(rememberScrollState())
                 .padding(20.dp),
         ) {
             Text("加入播放列表", style = XmlyType.Section, color = XmlyColors.TextPrimary)
@@ -359,10 +412,8 @@ fun AddToPlaylistOverlay(
                     style = XmlyType.BodyRegular, color = XmlyColors.TextSecondary)
                 Spacer(Modifier.height(14.dp))
             } else {
-                Column(
-                    Modifier.heightIn(max = 300.dp)
-                        .verticalScroll(rememberScrollState()),
-                ) {
+                // 滚动交给外层卡片，内层不再套同向滚动（嵌套手势打架）
+                Column {
                     playlists.forEach { playlist ->
                         val contained = playlist.id in containsIds
                         Row(
@@ -402,13 +453,12 @@ fun AddToPlaylistOverlay(
                     onValueChange = { nameDraft = it },
                     placeholder = "新建列表名字",
                     modifier = Modifier.weight(1f),
-                    onDone = { onCreate(nameDraft); nameDraft = "" },
+                    // 不主动清草稿：创建成功弹层被关、草稿随组合销毁；
+                    // 创建失败（如达 50 上限）弹层留着，草稿原样保留重试
+                    onDone = { onCreate(nameDraft) },
                 )
                 Spacer(Modifier.width(10.dp))
-                SmallPill("新建并加入", accent = true) {
-                    onCreate(nameDraft)
-                    nameDraft = ""
-                }
+                SmallPill("新建并加入", accent = true) { onCreate(nameDraft) }
             }
             message?.let {
                 Spacer(Modifier.height(12.dp))

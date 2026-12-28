@@ -13,6 +13,8 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
@@ -45,6 +47,10 @@ class DownloadStore(
     private val dir = File(context.filesDir, "downloads").apply { mkdirs() }
     private val scope = CoroutineScope(Dispatchers.Main)
     private val jobs = mutableMapOf<Long, Job>()
+    /** 同时下载上限 2：多集连点不能无限并发抢带宽/连接。 */
+    private val downloadSemaphore = Semaphore(MAX_CONCURRENT_DOWNLOADS)
+    /** 元数据 JSON 解析失败：原串已隔离备份，禁止回写空表覆盖。 */
+    private var metadataCorrupt = false
     /** 每次下载一个代次：取消后立刻重下，旧协程不能删新文件/清新进度。 */
     private val generations = mutableMapOf<Long, Long>()
     private var nextGeneration = 0L
@@ -56,11 +62,19 @@ class DownloadStore(
 
     init {
         items = load()
-        reconcileFiles()
+        // 对账只在进程内第一个实例执行：PlaybackService 等后续实例
+        // 构造时若再对账，会把正在下载的 .part 当孤儿删掉、下载必失败。
+        // 后续实例只读元数据，不删文件、不回写。
+        if (claimReconcile()) reconcileFiles()
     }
 
-    /** 启动对账：删孤儿 .part/.audio，元数据只保留文件真实存在的集。 */
+    /**
+     * 启动对账：删孤儿 .part/.audio，元数据只保留文件真实存在的集。
+     * 元数据损坏时 keep 集不可信：不删任何文件、不回写，等隔离备份
+     * 里的原串人工/后续版本恢复，不能把用户缓存一并清掉。
+     */
     private fun reconcileFiles() {
+        if (metadataCorrupt) return
         val keep = items.map { it.track.id }.toSet()
         dir.listFiles()?.forEach { file ->
             val id = file.name.substringBefore('.').toLongOrNull()
@@ -96,18 +110,26 @@ class DownloadStore(
     ) {
         if (isCached(track.id) || isDownloading(track.id)) return
         lastError = null
+        // 音质档在下载开始时捕获：解析地址用的就是这一档；下载途中
+        // 用户改设置，完成时再取会把旧档文件标成新档、播放误判命中。
+        val capturedQuality = runCatching { qualityProvider() }
+            .getOrDefault(AudioQuality.HIGH)
         val generation = ++nextGeneration
         generations[track.id] = generation
         progress[track.id] = -1f
         lateinit var job: Job
         job = scope.launch {
             try {
-                val url = resolveUrl(track)
-                if (generations[track.id] != generation) {
-                    throw CancellationException("download superseded")
-                }
-                val size = withContext(Dispatchers.IO) {
-                    fetchToFile(url, track.id, generation)
+                // 并发上限 2：超出的排队等许可（取消可打断等待），
+                // 不无限并发。排队期间 progress 已占位，界面显示下载中。
+                val size = downloadSemaphore.withPermit {
+                    val url = resolveUrl(track)
+                    if (generations[track.id] != generation) {
+                        throw CancellationException("download superseded")
+                    }
+                    withContext(Dispatchers.IO) {
+                        fetchToFile(url, track.id, generation)
+                    }
                 }
                 if (generations[track.id] != generation) {
                     fileFor(track.id).delete()
@@ -119,14 +141,19 @@ class DownloadStore(
                     coverUrl = coverUrl ?: track.coverUrl,
                     sizeBytes = size,
                     cachedAtMs = System.currentTimeMillis(),
-                    quality = qualityProvider(),
+                    quality = capturedQuality,
                 )
                 items = listOf(item) + items.filterNot { it.track.id == track.id }
+                // 新条目落盘即新权威表（损坏原串已在隔离备份里）。
+                metadataCorrupt = false
                 save()
             } catch (e: CancellationException) {
                 // 用户取消/清空不是失败，不报错误；part 文件由 fetch 清理。
                 throw e
             } catch (e: Exception) {
+                // 失败（非取消）清掉自己这一代的 .part，不留残文件占空间；
+                // 文件名带代次，删的必是自己的，不碰重下的新任务。
+                File(dir, "${track.id}.$generation.part").delete()
                 if (generations[track.id] == generation) {
                     lastError = e.message ?: "缓存失败，检查网络后重试"
                 }
@@ -153,6 +180,7 @@ class DownloadStore(
     fun delete(trackId: Long) {
         cancel(trackId)
         fileFor(trackId).delete()
+        deletePartFiles(trackId)
         items = items.filterNot { it.track.id == trackId }
         save()
     }
@@ -161,8 +189,18 @@ class DownloadStore(
         // 正在下载的也要取消（旧版只清已缓存，下载完又冒出来）。
         val ids = (items.map { it.track.id } + jobs.keys + progress.keys).distinct()
         ids.forEach { cancel(it); fileFor(it).delete() }
+        // .part 一并清：排队/失败残留的半成品不能在清空后还占空间。
+        dir.listFiles()?.forEach { if (it.name.endsWith(".part")) it.delete() }
         items = emptyList()
+        // 用户显式清空是权威操作，元数据损坏状态随之解除。
+        metadataCorrupt = false
         save()
+    }
+
+    private fun deletePartFiles(trackId: Long) {
+        dir.listFiles()?.forEach {
+            if (it.name.startsWith("$trackId.") && it.name.endsWith(".part")) it.delete()
+        }
     }
 
     /** 已缓存 + 正在下载的集数，设置页计数用。 */
@@ -247,6 +285,14 @@ class DownloadStore(
                 part.delete()
             }
             return target.length()
+        } catch (e: CancellationException) {
+            part.delete()
+            throw e
+        } catch (e: Exception) {
+            // 失败（非取消）一律删 .part：HTTP 错误/非音频/截断/IO 异常
+            // 都不留半成品（旧版 done<=0 等路径会漏删）。
+            part.delete()
+            throw e
         } finally {
             conn.disconnect()
         }
@@ -261,6 +307,24 @@ class DownloadStore(
 
     companion object {
         private const val KEY = "downloads_json"
+        private const val KEY_CORRUPT_BACKUP = "downloads_json_corrupt_backup"
+        internal const val MAX_CONCURRENT_DOWNLOADS = 2
+
+        /** 进程内对账闸门：只有第一个实例能对账删文件。 */
+        @Volatile
+        private var reconciledOnce = false
+
+        private fun claimReconcile(): Boolean = synchronized(this) {
+            if (reconciledOnce) false else {
+                reconciledOnce = true
+                true
+            }
+        }
+
+        /** 单测重置对账闸门（模拟新进程首次构造）。 */
+        internal fun resetReconcileGateForTest() = synchronized(this) {
+            reconciledOnce = false
+        }
 
         /** 常见音频文件头；HTML/JSON 错误页即使 Content-Type 伪装也会被拦。 */
         internal fun isAudioHeader(head: ByteArray): Boolean {
@@ -279,8 +343,9 @@ class DownloadStore(
     }
 
     private fun load(): List<CachedTrack> {
-        val raw = prefs.getString(KEY, null) ?: return emptyList()
-        return runCatching {
+        val raw = runCatching { prefs.getString(KEY, null) }.getOrNull()
+            ?: return emptyList()
+        val parsed = runCatching {
             val arr = JSONArray(raw)
             buildList {
                 for (i in 0 until arr.length()) {
@@ -311,10 +376,24 @@ class DownloadStore(
                     )
                 }
             }
-        }.getOrDefault(emptyList())
+        }
+        return parsed.getOrElse {
+            // 解析失败：隔离备份原串（已有备份不覆盖，先到的最接近原始），
+            // 标记损坏阻止对账删文件与回写空表——旧版直接回空表再 save，
+            // 元数据和缓存文件会被对账一并清掉且不可恢复。
+            metadataCorrupt = true
+            runCatching {
+                if (prefs.getString(KEY_CORRUPT_BACKUP, null).isNullOrEmpty()) {
+                    prefs.edit().putString(KEY_CORRUPT_BACKUP, raw).commit()
+                }
+            }
+            emptyList()
+        }
     }
 
     private fun save() {
+        // 元数据损坏且无新条目时不回写：空表会覆盖掉可恢复的原串。
+        if (metadataCorrupt && items.isEmpty()) return
         val arr = JSONArray()
         items.forEach { item ->
             arr.put(
@@ -330,7 +409,9 @@ class DownloadStore(
                     .put("quality", item.quality.name)
             )
         }
-        prefs.edit().putString(KEY, arr.toString()).apply()
+        // commit 同步落盘：下载完成立刻被杀进程也不能丢元数据，
+        // 否则文件在、表里没有，下次对账当孤儿删掉。
+        prefs.edit().putString(KEY, arr.toString()).commit()
     }
 
 }
