@@ -82,7 +82,6 @@ import com.lin.xmly.player.PlayerController
 import kotlinx.coroutines.delay
 import top.yukonga.miuix.kmp.basic.Icon
 import top.yukonga.miuix.kmp.basic.Text
-import top.yukonga.miuix.kmp.blur.LayerBackdrop
 import top.yukonga.miuix.kmp.icon.MiuixIcons
 import top.yukonga.miuix.kmp.icon.extended.AddCircle
 import top.yukonga.miuix.kmp.icon.extended.Back
@@ -196,6 +195,10 @@ fun HomeScreen(
     // 保持旧行为（首卡标「正在听」）；显式传 null = 当前无播放。
     currentTrackId: Long? = -1L,
     isPlaying: Boolean = false,
+    // 加载更多放列表底部，滑到底才出现；浮层常驻会遮挡首页内容。
+    canLoadMore: Boolean = false,
+    loadMoreLoading: Boolean = false,
+    onLoadMore: (() -> Unit)? = null,
 ) {
     var searchFocused by remember { mutableStateOf(false) }
     val hour = remember { java.util.Calendar.getInstance().get(java.util.Calendar.HOUR_OF_DAY) }
@@ -373,6 +376,32 @@ fun HomeScreen(
                 }
                 itemsIndexed(albums) { index, album ->
                     AlbumRow(album, entranceIndex = index) { onOpenAlbum(album) }
+                }
+            }
+        }
+        if (albums.isNotEmpty() && canLoadMore && onLoadMore != null) {
+            item {
+                Box(
+                    Modifier.fillMaxWidth().padding(top = 6.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Box(
+                        Modifier.clip(CircleShape).background(XmlyColors.ChipBg)
+                            .border(0.5.dp, XmlyColors.CardBorder, CircleShape)
+                            .then(
+                                if (loadMoreLoading) Modifier
+                                else Modifier.pressClickable(scale = 0.95f) { onLoadMore() }
+                            )
+                            .padding(horizontal = 22.dp, vertical = 10.dp)
+                    ) {
+                        Text(
+                            if (loadMoreLoading) "加载中…" else "加载更多",
+                            style = XmlyType.BodyRegular,
+                            fontWeight = FontWeight.SemiBold,
+                            color = if (loadMoreLoading) XmlyColors.TextSecondary
+                                else XmlyColors.AccentDeep,
+                        )
+                    }
                 }
             }
         }
@@ -652,7 +681,6 @@ fun AlbumScreen(
     message: String?,
     currentTrackId: Long?,
     isPlaying: Boolean = false,
-    backdrop: LayerBackdrop? = null,
     onBack: () -> Unit,
     onPlayTrack: (Int) -> Unit,
     onLoadMore: (() -> Unit)? = null,
@@ -660,6 +688,8 @@ fun AlbumScreen(
     cachedIds: Set<Long> = emptySet(),
     downloadProgress: Map<Long, Float> = emptyMap(),
     onToggleDownload: ((Track) -> Unit)? = null,
+    onBatchDownload: (() -> Unit)? = null,
+    batchDownloadBusy: Boolean = false,
     onOpenComments: (() -> Unit)? = null,
     onAddToPlaylist: ((Track) -> Unit)? = null,
     bottomInset: androidx.compose.ui.unit.Dp = 190.dp,
@@ -672,7 +702,8 @@ fun AlbumScreen(
             .padding(horizontal = XmlySpace.Page)
     ) {
         Spacer(Modifier.height(8.dp))
-        GlassCircleButton(backdrop = backdrop, onClick = onBack) {
+        // 返回钮在捕获层内，只能用降级玻璃，不能 drawBackdrop 自身所在层
+        GlassCircleButton(onClick = onBack) {
             Icon(
                 imageVector = MiuixIcons.Regular.Back,
                 contentDescription = "返回",
@@ -738,6 +769,12 @@ fun AlbumScreen(
                     fontWeight = FontWeight.SemiBold)
             }
             Spacer(Modifier.weight(1f))
+            if (onBatchDownload != null && tracks.isNotEmpty()) {
+                GlassPill(if (batchDownloadBusy) "缓存中…" else "批量缓存") {
+                    if (!batchDownloadBusy) onBatchDownload()
+                }
+                Spacer(Modifier.width(8.dp))
+            }
             if (onOpenComments != null) GlassPill("评论") { onOpenComments() }
         }
         Spacer(Modifier.height(18.dp))
@@ -745,7 +782,7 @@ fun AlbumScreen(
             Text("节目", style = XmlyType.Section, color = XmlyColors.TextPrimary)
             if (tracks.isNotEmpty()) {
                 Spacer(Modifier.width(8.dp))
-                Text("${tracks.size} 集 · 点右侧缓存可离线听", style = XmlyType.Caption, color = XmlyColors.TextTertiary)
+                Text("${tracks.size} 集 · 批量缓存只缓存有权听的集", style = XmlyType.Caption, color = XmlyColors.TextTertiary)
             }
         }
         // 空/错状态不挂满高空白卡：曲目为空时只显示一张紧凑状态卡
@@ -1979,7 +2016,8 @@ private fun VipAccountCard(
                         Spacer(Modifier.width(9.dp))
                         Text(
                             when {
-                                profile?.isVip == true -> "畅听全站"
+                                profile?.isVip == true ->
+                                    vipRemainingText(profile.vipExpireTime) ?: "畅听全站"
                                 profile != null -> "uid ${profile.uid}"
                                 uid != null -> "uid $uid · 同步中"
                                 else -> "正在同步账号…"

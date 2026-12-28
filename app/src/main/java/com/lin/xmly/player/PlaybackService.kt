@@ -27,6 +27,7 @@ import com.lin.xmly.data.CookieStore
 import com.lin.xmly.data.DownloadStore
 import com.lin.xmly.data.HistoryStore
 import com.lin.xmly.data.PlaybackPrefs
+import com.lin.xmly.data.ProgressWritebackManager
 import com.lin.xmly.data.QueueKind
 import com.lin.xmly.data.QueueSnapshot
 import com.lin.xmly.data.QueueStore
@@ -51,8 +52,29 @@ import kotlinx.coroutines.launch
 class PlaybackService : MediaSessionService() {
     private var session: MediaSession? = null
     private var exoPlayer: ExoPlayer? = null
+    private var audioEffects: AudioEffectController? = null
+    /** 已跳过片尾的集，防止 5 秒轮询重复触发切集。 */
+    private var outroSkippedTrackId: Long? = null
     private val historyStore by lazy { HistoryStore(this) }
     private val queueStore by lazy { QueueStore(this) }
+    // 进度回写（默认开）：后台播放时界面不在，服务这份保存也要能回写，
+    // 否则划掉界面听一晚上官方端还是旧进度。关时管理器直接不入队。
+    private val progressWriteback by lazy {
+        val settings = SettingsStore(this)
+        val cookies = CookieStore(this)
+        ProgressWritebackManager(
+            context = this,
+            apiProvider = {
+                XimalayaApi(
+                    cookieProvider = { cookies.cookie },
+                    qualityProvider = { settings.quality },
+                    deviceIdProvider = { settings.progressSyncDeviceId },
+                )
+            },
+            settingsStore = settings,
+            cookieStore = cookies,
+        )
+    }
     private val serviceScope = CoroutineScope(Dispatchers.Main + SupervisorJob())
     private var advancing = false
     /** 切集进行中又收到通知/耳机切集：累积 delta 不丢弃，完成后执行。 */
@@ -81,8 +103,28 @@ class PlaybackService : MediaSessionService() {
             // onIsPlayingChanged 负责启停这个轮询。
             if (exoPlayer?.isPlaying == true) {
                 persistPosition(durable = false)
+                checkSkipOutro()
                 handler.postDelayed(this, 5_000)
             }
+        }
+    }
+
+    /** 跳过片尾：剩余进入片尾区自动下一集（UI 在走桥，不在走快照）。 */
+    private fun checkSkipOutro() {
+        val player = exoPlayer ?: return
+        val trackId = player.currentMediaItem?.mediaId?.toLongOrNull() ?: return
+        if (outroSkippedTrackId == trackId) return
+        val skipSec = SettingsStore(this).skipOutroSec
+        if (shouldSkipOutro(
+                player.currentPosition.coerceAtLeast(0),
+                if (player.duration > 0) player.duration else 0,
+                skipSec,
+            )
+        ) {
+            outroSkippedTrackId = trackId
+            persistPosition(durable = true)
+            val bridge = PlayerQueueBridge.onNext
+            if (bridge != null) bridge() else advanceFromSnapshot(1, autoAdvance = true)
         }
     }
 
@@ -143,33 +185,35 @@ class PlaybackService : MediaSessionService() {
         val metadata = item.mediaMetadata
         val albumTitle = metadata.albumTitle?.toString().orEmpty()
         val cover = metadata.artworkUri?.toString()
+        val track = Track(
+            id = trackId,
+            albumId = metadata.extras?.getLong("albumId", 0L) ?: 0L,
+            title = metadata.title?.toString().orEmpty(),
+            durationSec = metadata.extras?.getInt("durationSec", 0)
+                ?: if (player.duration > 0) (player.duration / 1000).toInt() else 0,
+            playCount = 0,
+            coverUrl = cover,
+            albumTitle = albumTitle.ifBlank { null },
+        )
         if (durable) {
             // 暂停/销毁：精确位置同步落盘。显式拖回 0 已由
             // PlayerController.seekTo 先 flush 写成 0；这里位置为 0
             // 而历史还有断点，只可能是 setMediaItem 重置/更新重启，
-            // 写回去会把断点清掉（剩19分钟点播放重新开始），跳过。
+            // 写回去会把断点清掉（剩19分钟点播放重新开始），跳过，
+            // 回写同样不能把这个假 0 写到官方端。
             val existing = historyStore.list().firstOrNull { it.track.id == trackId }
             if (existing != null) {
                 if (position > 0 || existing.positionMs <= 5_000) {
                     historyStore.updatePosition(trackId, position, durable = true)
+                    progressWriteback.onFlush(track, albumTitle, cover, position)
                 }
                 return
             }
         }
         if (position <= 0) return
-        historyStore.record(
-            Track(
-                id = trackId,
-                albumId = metadata.extras?.getLong("albumId", 0L) ?: 0L,
-                title = metadata.title?.toString().orEmpty(),
-                durationSec = metadata.extras?.getInt("durationSec", 0)
-                    ?: if (player.duration > 0) (player.duration / 1000).toInt() else 0,
-                playCount = 0,
-                coverUrl = cover,
-                albumTitle = albumTitle.ifBlank { null },
-            ),
-            albumTitle, cover, position,
-        )
+        historyStore.record(track, albumTitle, cover, position)
+        if (durable) progressWriteback.onFlush(track, albumTitle, cover, position)
+        else progressWriteback.onProgress(track, albumTitle, cover, position)
     }
 
     override fun onCreate() {
@@ -201,6 +245,13 @@ class PlaybackService : MediaSessionService() {
             .setSeekForwardIncrementMs(15_000)
             .build()
         this.exoPlayer = exoPlayer
+        // 音效预设挂 audioSession，设置页切换经桥即时生效。
+        audioEffects = AudioEffectController(exoPlayer.audioSessionId).also {
+            it.apply(SettingsStore(this).audioEffect)
+        }
+        PlayerQueueBridge.applyAudioEffect = {
+            audioEffects?.apply(SettingsStore(this).audioEffect)
+        }
         // 倍速冷启动恢复，服务先起播时也不是 1.0。
         exoPlayer.setPlaybackSpeed(PlaybackPrefs.loadSpeed(this))
         exoPlayer.addListener(object : Player.Listener {
@@ -451,7 +502,11 @@ class PlaybackService : MediaSessionService() {
         queueStore.save(snap.copy(index = index), durable = true)
         // 历史等真起播再记（onIsPlayingChanged），快速连点不记中间集。
         pendingHistoryRecord = Triple(track, albumTitle, cover)
-        player.setMediaItem(item, resumeMs)
+        // 跳过片头：后台切集起播位置在片头内直接跳过
+        val startMs = applySkipIntro(
+            resumeMs, track.durationSec * 1000L, SettingsStore(this).skipIntroSec,
+        )
+        player.setMediaItem(item, startMs)
         player.setPlaybackSpeed(PlaybackPrefs.loadSpeed(this))
         player.prepare()
         player.play()
@@ -590,6 +645,9 @@ class PlaybackService : MediaSessionService() {
     }
 
     override fun onDestroy() {
+        PlayerQueueBridge.applyAudioEffect = null
+        audioEffects?.release()
+        audioEffects = null
         PlayerQueueBridge.onNextFallback = null
         PlayerQueueBridge.onPrevFallback = null
         PlayerQueueBridge.canNextFallback = null
@@ -622,6 +680,8 @@ object PlayerQueueBridge {
     @Volatile var onPrevFallback: (() -> Unit)? = null
     @Volatile var canNextFallback: (() -> Boolean)? = null
     @Volatile var canPrevFallback: (() -> Boolean)? = null
+    /** 设置页切换音效预设后通知服务即时套用到当前播放。 */
+    @Volatile var applyAudioEffect: (() -> Unit)? = null
 }
 
 /**

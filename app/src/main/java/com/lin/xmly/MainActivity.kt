@@ -70,6 +70,7 @@ import com.lin.xmly.data.LaunchReporter
 import com.lin.xmly.data.HistoryStore
 import com.lin.xmly.data.Playlist
 import com.lin.xmly.data.PlaylistStore
+import com.lin.xmly.data.ProgressWritebackManager
 import com.lin.xmly.data.QueueKind
 import com.lin.xmly.data.QueueStore
 import com.lin.xmly.data.SearchHistoryStore
@@ -163,6 +164,15 @@ class MainActivity : ComponentActivity() {
         val api = XimalayaApi(
             cookieProvider = { cookieStore.cookie },
             qualityProvider = { settingsStore.quality },
+            deviceIdProvider = { settingsStore.progressSyncDeviceId },
+        )
+        // 进度回写管理器（默认开）：界面与后台服务共用同一队列文件，
+        // 开关关时不入队、不发请求。
+        val progressWriteback = ProgressWritebackManager(
+            context = this,
+            apiProvider = { api },
+            settingsStore = settingsStore,
+            cookieStore = cookieStore,
         )
         val packageInfo = runCatching {
             packageManager.getPackageInfo(packageName, 0)
@@ -218,6 +228,9 @@ class MainActivity : ComponentActivity() {
                 lastProgressSave = now
                 historyStore.updatePosition(track.id, position)
             }
+            progressWriteback.onProgress(
+                track, player.currentAlbumTitle, player.currentCoverUrl, position,
+            )
         }
         player.onPositionFlush = { track, position ->
             lastProgressSave = System.currentTimeMillis()
@@ -226,6 +239,9 @@ class MainActivity : ComponentActivity() {
             historyStore.upsertPosition(
                 track, player.currentAlbumTitle, player.currentCoverUrl,
                 position, durable = true,
+            )
+            progressWriteback.onFlush(
+                track, player.currentAlbumTitle, player.currentCoverUrl, position,
             )
         }
         // 冷启动恢复态位置对齐历史断点（resumePositionFor 刚接好）。
@@ -254,6 +270,7 @@ class MainActivity : ComponentActivity() {
                     onThemeMode = { themeMode = it; themeStore.mode = it },
                     downloadStore = downloadStore,
                     settingsStore = settingsStore,
+                    progressWriteback = progressWriteback,
                     searchHistoryStore = searchHistoryStore,
                     playlistStore = playlistStore,
                     appVersionName = appVersionName,
@@ -289,6 +306,24 @@ private sealed interface Route {
     data class Comments(val title: String, val albumId: Long?, val trackId: Long?, val returnTo: Route) : Route
     /** 播放列表详情：只存 id，内容从 PlaylistStore 现读，改名/删集即时反映。 */
     data class PlaylistDetail(val playlistId: Long) : Route
+}
+
+/** 设置页回写状态文案：待同步/失败原因/上次成功，如实显示。 */
+private fun progressWritebackStatusText(manager: ProgressWritebackManager?): String {
+    val status = manager?.status()
+        ?: return "已打开：播放进度会同步回官方云端历史"
+    return when {
+        status.lastError != null && status.pendingCount > 0 ->
+            "待同步 ${status.pendingCount} 条 · 上次失败：${status.lastError}"
+        status.pendingCount > 0 ->
+            "待同步 ${status.pendingCount} 条，联网后自动上报"
+        status.lastSuccessAtMs > 0 -> {
+            val time = java.text.SimpleDateFormat("MM-dd HH:mm", java.util.Locale.CHINA)
+                .format(java.util.Date(status.lastSuccessAtMs))
+            "已同步到官方云端历史 · 上次 $time"
+        }
+        else -> "已打开：播放进度会同步回官方云端历史"
+    }
 }
 
 private fun routeLabel(route: Route): String = when (route) {
@@ -335,6 +370,7 @@ internal fun AppRoot(
     onThemeMode: ((ThemeMode) -> Unit)? = null,
     downloadStore: DownloadStore? = null,
     settingsStore: SettingsStore? = null,
+    progressWriteback: ProgressWritebackManager? = null,
     searchHistoryStore: SearchHistoryStore? = null,
     playlistStore: PlaylistStore? = null,
     appVersionName: String = "",
@@ -508,6 +544,8 @@ internal fun AppRoot(
      * 显示旧账号内容。同步异常不走这里——异常不清数据、不假退出。
      */
     fun clearAccountData() {
+        // 待回写队列是旧账号进度，换账号/退出必须清，不能写进新账号。
+        progressWriteback?.clearForAccountChange()
         subscriptions = emptyList()
         likedTracks = emptyList()
         following = emptyList()
@@ -530,6 +568,13 @@ internal fun AppRoot(
     var audioQuality by remember {
         mutableStateOf(settingsStore?.quality ?: com.lin.xmly.data.AudioQuality.HIGH)
     }
+    var audioEffect by remember {
+        mutableStateOf(
+            settingsStore?.audioEffect ?: com.lin.xmly.data.AudioEffectPreset.OFF
+        )
+    }
+    var skipIntroSec by remember { mutableIntStateOf(settingsStore?.skipIntroSec ?: 0) }
+    var skipOutroSec by remember { mutableIntStateOf(settingsStore?.skipOutroSec ?: 0) }
     // 诊断日志开关（默认关）：设置页与反馈页共用同一状态，切换即持久化
     // 并同步 DiagnosticsLog（开=清旧开始记录，关=停记并删日志）。
     var diagnosticsLogEnabled by remember {
@@ -539,6 +584,67 @@ internal fun AppRoot(
         diagnosticsLogEnabled = value
         settingsStore?.diagnosticsLogEnabled = value
         DiagnosticsLog.setEnabled(value)
+    }
+    // 进度回写开关（默认开）：打开立刻把当前进度入队并补报积压，
+    // 状态行如实显示待同步/已同步/失败；关掉停止上报，只存本机。
+    var cloudWritebackEnabled by remember {
+        mutableStateOf(settingsStore?.cloudProgressWritebackEnabled ?: true)
+    }
+    var cloudWritebackStatus by remember {
+        mutableStateOf(progressWritebackStatusText(progressWriteback))
+    }
+    fun refreshCloudWritebackStatus() {
+        cloudWritebackStatus = if (cloudWritebackEnabled && !loggedIn) {
+            "已打开，登录后播放进度会自动同步到官方"
+        } else {
+            progressWritebackStatusText(progressWriteback)
+        }
+    }
+    fun setCloudWritebackEnabled(value: Boolean) {
+        cloudWritebackEnabled = value
+        settingsStore?.cloudProgressWritebackEnabled = value
+        if (value) {
+            player.currentTrack?.let { track ->
+                progressWriteback?.onFlush(
+                    track, player.currentAlbumTitle, player.currentCoverUrl,
+                    player.positionMs,
+                )
+            }
+            progressWriteback?.kick(clearCooldown = true)
+        }
+        refreshCloudWritebackStatus()
+    }
+    // 进设置页时刷新一次状态（后台服务可能刚同步成功/失败）。
+    androidx.compose.runtime.LaunchedEffect(route) {
+        if (route == Route.Settings) refreshCloudWritebackStatus()
+    }
+    /**
+     * 看视频领时长：去官方 App 真看广告任务领取，本 App 不代领、
+     * 不伪造广告完成。优先官方主 App，其次极速版，都没有开网页。
+     */
+    fun openRewardDuration() {
+        val pm = appContext.packageManager
+        for (pkg in listOf("com.ximalaya.ting.android", "com.ximalaya.ting.lite")) {
+            val intent = pm.getLaunchIntentForPackage(pkg)
+            if (intent != null) {
+                runCatching { appContext.startActivity(intent) }
+                    .onSuccess {
+                        showGlobalError("已打开官方喜马拉雅，在首页完成看视频领时长后回听屿刷新")
+                        return
+                    }
+            }
+        }
+        val web = android.content.Intent(
+            android.content.Intent.ACTION_VIEW,
+            android.net.Uri.parse("https://www.ximalaya.com/"),
+        )
+        runCatching { appContext.startActivity(web) }
+            .onSuccess {
+                showGlobalError("未找到官方 App，已打开喜马拉雅网页")
+            }
+            .onFailure {
+                showGlobalError("打不开官方喜马拉雅，请先安装官方 App 再领时长")
+            }
     }
     var comments by remember { mutableStateOf<List<com.lin.xmly.api.CommentItem>>(emptyList()) }
     var commentsTotal by remember { mutableIntStateOf(0) }
@@ -598,6 +704,60 @@ internal fun AppRoot(
             store.isDownloading(track.id) -> store.cancel(track.id)
             store.isCached(track.id) -> store.delete(track.id)
             else -> store.download(track, albumTitle, cover) { api.resolvePlayUrl(it) }
+        }
+    }
+
+    var batchDownloadBusy by remember { mutableStateOf(false) }
+
+    /**
+     * 批量缓存专辑页已加载的集：已缓存/下载中跳过；每集仍经
+     * resolvePlayUrl 按账号权限解析，无权限/试听集自动跳过，
+     * 不缓存试听片段。并发仍由 DownloadStore 限 2，完成后汇总一次。
+     */
+    fun batchDownloadLoaded(albumTitle: String, cover: String?) {
+        val store = downloadStore ?: return
+        if (batchDownloadBusy) return
+        val loaded = tracks.distinctBy { it.id }
+        val candidates = loaded.filterNot {
+            store.isCached(it.id) || store.isDownloading(it.id)
+        }
+        if (candidates.isEmpty()) {
+            showGlobalError(
+                if (loaded.isEmpty()) "还没有加载到节目，先等曲目加载完"
+                else "已加载的 ${loaded.size} 集都已缓存或正在缓存"
+            )
+            return
+        }
+        batchDownloadBusy = true
+        showGlobalError("开始批量缓存 ${candidates.size} 集，无权限集会自动跳过")
+        var remaining = candidates.size
+        var succeeded = 0
+        var unauthorized = 0
+        var failed = 0
+        var cancelled = 0
+        candidates.forEach { track ->
+            store.download(
+                track, albumTitle, cover,
+                reportError = false,
+                onFinished = { ok, error ->
+                    when {
+                        ok -> succeeded++
+                        error is kotlinx.coroutines.CancellationException -> cancelled++
+                        com.lin.xmly.data.BatchCachePolicy.isUnauthorized(error) ->
+                            unauthorized++
+                        else -> failed++
+                    }
+                    remaining--
+                    if (remaining == 0) {
+                        batchDownloadBusy = false
+                        val parts = mutableListOf("批量缓存完成：成功 $succeeded 集")
+                        if (unauthorized > 0) parts += "无权限跳过 $unauthorized 集"
+                        if (failed > 0) parts += "失败 $failed 集"
+                        if (cancelled > 0) parts += "取消 $cancelled 集"
+                        showGlobalError(parts.joinToString("，"))
+                    }
+                },
+            ) { api.resolvePlayUrl(it) }
         }
     }
 
@@ -1539,6 +1699,7 @@ internal fun AppRoot(
         loggedIn = true
         profile = user
         mineMessage = successMessage
+        progressWriteback?.kick()
         syncAccount()
         loadHomeFeed()
     }
@@ -1547,6 +1708,8 @@ internal fun AppRoot(
     // 切回来、或更新后从后台恢复，进度都停在旧值。60 秒节流。
     androidx.compose.runtime.SideEffect {
         (appContext as? MainActivity)?.foregroundSync = {
+            // 回前台补报回写积压（开关关时管理器直接返回）。
+            progressWriteback?.kick()
             if (cookieStore.isLoggedIn &&
                 System.currentTimeMillis() - lastAccountSyncAt > 60_000
             ) {
@@ -1696,6 +1859,9 @@ internal fun AppRoot(
                     bottomInset = bottomOverlayHeight,
                     currentTrackId = player.currentTrack?.id,
                     isPlaying = player.isPlaying,
+                    canLoadMore = homeHasMore,
+                    loadMoreLoading = homeLoadMoreLoading,
+                    onLoadMore = ::loadMoreHome,
                 )
                 Route.Subscriptions -> SubscriptionScreen(
                     loggedIn = loggedIn,
@@ -1849,6 +2015,11 @@ internal fun AppRoot(
                         val a = detailAlbum ?: r.album
                         toggleDownload(track, a.title, a.coverUrl)
                     },
+                    onBatchDownload = {
+                        val a = detailAlbum ?: r.album
+                        batchDownloadLoaded(a.title, a.coverUrl)
+                    },
+                    batchDownloadBusy = batchDownloadBusy,
                     onOpenComments = {
                         val a = detailAlbum ?: r.album
                         openComments(a.title, a.id, null, r)
@@ -1858,7 +2029,9 @@ internal fun AppRoot(
                         openAddToPlaylist(track, a.title, a.coverUrl)
                     },
                     bottomInset = bottomOverlayHeight,
-                    backdrop = backdrop,
+                    // 专辑页在 layerBackdrop 捕获层内，页内控件不能再
+                    // drawBackdrop 同一层（自引用递归绘制，真机闪退，
+                    // 2026-12-29 用户反馈播放页点节目列表闪退）。
                     onRetryTracks = { openAlbum(detailAlbum ?: r.album, r.returnTo) },
                 )
                 is Route.Player -> PlayerScreen(
@@ -1910,12 +2083,23 @@ internal fun AppRoot(
                     onThemeMode = onThemeMode,
                     quality = audioQuality,
                     onQuality = { audioQuality = it; settingsStore?.quality = it },
+                    audioEffect = audioEffect,
+                    onAudioEffect = {
+                        audioEffect = it
+                        settingsStore?.audioEffect = it
+                        com.lin.xmly.player.PlayerQueueBridge.applyAudioEffect?.invoke()
+                    },
+                    skipIntroSec = skipIntroSec,
+                    onSkipIntroSec = { skipIntroSec = it; settingsStore?.skipIntroSec = it },
+                    skipOutroSec = skipOutroSec,
+                    onSkipOutroSec = { skipOutroSec = it; settingsStore?.skipOutroSec = it },
                     downloadsCount = downloadStore?.activeCount() ?: 0,
                     downloadsTotalBytes = downloadStore?.totalBytes() ?: 0,
                     onClearDownloads = downloadStore?.let { store -> { store.clearAll() } },
                     historyCount = history.size,
                     onClearHistory = {
                         historyStore.clear()
+                        progressWriteback?.clearForAccountChange()
                         player.clearRestoredQueue()
                         refreshHistory()
                     },
@@ -1926,6 +2110,10 @@ internal fun AppRoot(
                     onOpenFeedback = { navigate(Route.Feedback(Route.Settings), RouteMotion.Push) },
                     diagnosticsLogEnabled = diagnosticsLogEnabled,
                     onDiagnosticsLogEnabled = ::setDiagnosticsLogEnabled,
+                    cloudWritebackEnabled = cloudWritebackEnabled,
+                    onCloudWritebackEnabled = ::setCloudWritebackEnabled,
+                    cloudWritebackStatus = cloudWritebackStatus,
+                    onOpenRewardDuration = ::openRewardDuration,
                     bottomInset = bottomOverlayHeight,
                     onBack = { navigate(Route.Mine, RouteMotion.Pop) },
                 )
@@ -2249,32 +2437,6 @@ internal fun AppRoot(
                     playlistMessage = null
                 },
             )
-        }
-
-        // 首页加载更多（HomeScreen 无分页入口，浮层药丸接 api hasMore）：
-        // 只在首页且还有下一页时出现，位于迷你播放器/底栏上方。
-        AnimatedVisibility(
-            visible = route == Route.Home && homeHasMore && albums.isNotEmpty(),
-            modifier = Modifier.align(Alignment.BottomCenter)
-                .padding(bottom = bottomOverlayHeight + 2.dp),
-            enter = slideInVertically(XmlyMotion.entrance()) { it / 2 } +
-                fadeIn(XmlyMotion.fadeInSpec()),
-            exit = slideOutVertically(XmlyMotion.pop()) { it / 2 } +
-                fadeOut(XmlyMotion.fadeOutSpec()),
-        ) {
-            GlassBar(backdrop = backdrop, contentPadding = 6.dp) {
-                Text(
-                    if (homeLoadMoreLoading) "加载中…" else "加载更多",
-                    fontSize = 13.5.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = if (homeLoadMoreLoading) {
-                        XmlyColors.TextSecondary
-                    } else XmlyColors.AccentDeep,
-                    modifier = Modifier
-                        .pressClickable(scale = 0.94f) { loadMoreHome() }
-                        .padding(horizontal = 18.dp, vertical = 8.dp),
-                )
-            }
         }
 
         // 全局错误提示条：播放/缓存/补队列失败在当前页顶部可见，4 秒自动消失。

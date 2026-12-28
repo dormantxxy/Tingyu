@@ -167,3 +167,25 @@ fun formatDuration(sec: Int): String {
 }
 
 fun formatMs(ms: Long): String = if (ms <= 0) "00:00" else formatDuration((ms / 1000).toInt())
+
+/**
+ * VIP 剩余时间文案（我的页账号卡）：expireTime 来自 currentUser 的
+ * vipExpireTime，单位未注明——小于 1e11 按秒、否则按毫秒归一。
+ * 0/负数表示平台没给到期时间，返回 null 让界面走兜底文案，
+ * 不编造剩余天数。
+ */
+fun vipRemainingText(expireTime: Long, nowMs: Long = System.currentTimeMillis()): String? {
+    if (expireTime <= 0) return null
+    val expireMs = if (expireTime < 100_000_000_000L) expireTime * 1000 else expireTime
+    val diff = expireMs - nowMs
+    if (diff <= 0) return "VIP 已过期"
+    val hour = 3_600_000L
+    val day = 24 * hour
+    val date = java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.CHINA)
+        .format(java.util.Date(expireMs))
+    return when {
+        diff < hour -> "剩余不到 1 小时 · $date 到期"
+        diff < day -> "剩余 ${diff / hour} 小时 · $date 到期"
+        else -> "剩余 ${diff / day} 天 · $date 到期"
+    }
+}

@@ -14,6 +14,7 @@ import java.net.SocketTimeoutException
 import java.net.URL
 import java.net.URLEncoder
 import java.net.UnknownHostException
+import java.security.MessageDigest
 
 /**
  * 喜马拉雅网页端接口层（个人学习测试，只访问用户账号有权使用的内容）。
@@ -32,15 +33,20 @@ import java.net.UnknownHostException
  *   未登录 ret=401 need login，带扫码 Cookie 可读今天/昨天/更早分组
  *   与 breakSecond 云端断点；只读）。
  *   回写调查（2026-12-26）：网页端无历史上报接口，同路径 POST/PUT
- *   及 update/report 等变体均 404，历史由官方 App 私有签名接口写入；
- *   伪造 App 签名有账号风控风险，不做。详见 README「断点云端回写调查」。
- *   本机播放另由 HistoryStore 保存断点。
+ *   及 update/report 等变体均 404，历史由官方 App 私有签名接口写入。
+ *   2026-12-28 lin 知道风控风险后拍板做回写、默认开：开关打开时走
+ *   官方历史合并接口 /nyx/v1/history/merge/android（表单 mergeRecords
+ *   + signature，服务端回 syncPoint 才算成功），关时只存本机断点。
+ *   接口事实参考公开第三方项目 XMPlus 的历史同步实现（AGPL，只借
+ *   接口方式，代码自写）。
  */
 class XimalayaApi(
     private val cookieProvider: () -> String?,
     /** 设置页音质偏好：只决定下发地址的挑选顺序，不绕过账号权限。 */
     private val qualityProvider: () -> com.lin.xmly.data.AudioQuality =
         { com.lin.xmly.data.AudioQuality.HIGH },
+    /** 进度回写用的本机设备标识（Cookie 里没有原设备 ID 时用）。 */
+    private val deviceIdProvider: () -> String = { "" },
 ) {
 
     suspend fun searchAlbums(keyword: String, page: Int = 1, rows: Int = 30): List<Album> =
@@ -571,6 +577,9 @@ class XimalayaApi(
         }
 
         private const val PLAY_URL_KEY_HEX = "aaad3e4fd540b0f79dca95606e72bf93"
+        // 历史合并签名材料串（公开第三方实现中的接口常量，非账号凭据）。
+        private const val HISTORY_SIGN_MATERIAL =
+            "23627d1451047b8d257a96af5db359538f081d651df75b4aa169508547208159"
         private const val BASE = "https://www.ximalaya.com"
         private const val UA_WEB = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
             "(KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
@@ -880,6 +889,102 @@ class XimalayaApi(
         return all.distinctBy { it.track.id }
     }
 
+    /**
+     * 把一条播放进度回写到官方云端历史（默认开，设置里关闭后不调用）。
+     *
+     * 走官方历史合并接口：表单 mergeRecords（endedAt/startedAt/type/
+     * itemId/childId/breakSecond/direction）+ signature。签名是对
+     * 「参数按 key 排序拼 k=v& + 上下文（uid/token/device/deviceId/
+     * version/channel/impl）」整串 ASCII 小写后取 MD5。服务端回
+     * data.syncPoint 才算确认成功；没有确认就抛错，队列保留重试，
+     * 不假装同步。token 只从本机 Cookie 解析，不落日志。
+     */
+    suspend fun reportCloudProgress(item: com.lin.xmly.data.PendingCloudProgress) {
+        val cookie = requireCookie("同步播放进度")
+        val context = historyContext(cookie, deviceIdProvider())
+            ?: throw ApiException("登录信息不完整，无法同步进度，请重新扫码登录", 401)
+        if (item.albumId <= 0) {
+            throw ApiException("这集缺少专辑信息，无法同步进度", 400)
+        }
+        val endedAt = item.updatedAtMs.coerceAtLeast(1L)
+        val startedAt = minOf(endedAt, maxOf(1L, endedAt - item.positionMs))
+        val breakSecond = (item.positionMs / 1000).coerceIn(
+            0L,
+            if (item.durationSec > 0) item.durationSec.toLong() else Long.MAX_VALUE,
+        )
+        val mergeRecords = JSONArray().put(
+            JSONObject()
+                .put("endedAt", endedAt.toString())
+                .put("startedAt", startedAt.toString())
+                .put("type", "1")
+                .put("itemId", item.albumId.toString())
+                .put("childId", item.trackId.toString())
+                .put("breakSecond", breakSecond.toString())
+                .put("direction", 0)
+        ).toString()
+        val params = linkedMapOf(
+            "mergeRecords" to mergeRecords,
+            "signature" to historySignature(mapOf("mergeRecords" to mergeRecords) + context),
+        )
+        val json = postFormJson(
+            url = "https://xdcs-collector.ximalaya.com/nyx/v1/history/merge/android",
+            params = params,
+            cookie = historyCookie(context),
+            userAgent = "ting_3.4.10.3(Android,30)",
+        )
+        val rawData = json.opt("data")
+        val data: JSONObject? = if (rawData is JSONObject) rawData
+            else if (rawData is String) runCatching { JSONObject(rawData) }.getOrNull()
+            else null
+        val syncPoint = data?.let {
+            optIntOrNull(it, "syncPoint")?.toLong()
+                ?: it.optString("syncPoint").toLongOrNull()
+        }
+        if (syncPoint == null || syncPoint < 0) {
+            throw ApiException("平台未确认进度同步，稍后自动重试")
+        }
+    }
+
+    /** 从登录 Cookie 解析历史接口上下文；缺 token/uid 返回 null。 */
+    internal fun historyContext(cookie: String, fallbackDeviceId: String): Map<String, String>? {
+        val token = Regex("""(?:^|;\s*)1&_token=([^;\s]+)""").find(cookie)
+            ?.groupValues?.get(1)?.trim().orEmpty()
+        val uid = token.substringBefore('&')
+        val tokenRest = token.substringAfter('&', "")
+        if (!uid.matches(Regex("[1-9][0-9]*")) || tokenRest.isBlank()) return null
+        val deviceField = Regex("""(?:^|;\s*)1&_device=([^;\s]+)""").find(cookie)
+            ?.groupValues?.get(1).orEmpty()
+        val cookieDeviceId = deviceField.split('&').getOrNull(1).orEmpty()
+        val deviceId = cookieDeviceId.ifBlank { fallbackDeviceId.trim() }
+        if (!deviceId.matches(Regex("[A-Za-z0-9_.:\\-]{1,128}"))) return null
+        return linkedMapOf(
+            "uid" to uid,
+            "token" to tokenRest,
+            "device" to "android",
+            "deviceId" to deviceId,
+            "version" to "3.4.10",
+            "channel" to "and-f5",
+            "impl" to "com.ximalaya.ting.lite",
+        )
+    }
+
+    private fun historyCookie(context: Map<String, String>): String =
+        "1&_token=${context["uid"]}&${context["token"]}; " +
+            "1&_device=android&${context["deviceId"]}&3.4.10; " +
+            "channel=and-f5; impl=com.ximalaya.ting.lite; appid=1463"
+
+    /** 历史合并签名：k=v& 按 key 排序拼接 + 材料串，ASCII 小写后 MD5。 */
+    internal fun historySignature(params: Map<String, String>): String {
+        val text = params.keys.sorted().joinToString("") { "$it=${params[it]}&" } +
+            HISTORY_SIGN_MATERIAL
+        val asciiLower = buildString(text.length) {
+            for (c in text) append(if (c in 'A'..'Z') c.lowercaseChar() else c)
+        }
+        return MessageDigest.getInstance("MD5")
+            .digest(asciiLower.toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(it) }
+    }
+
     // ---- 评论（只读，2026-12-26 实测 mobile 端点匿名可读）----
 
     /** 专辑评论：mobile.ximalaya.com/album-comment-mobile/...，按热度排。 */
@@ -1051,9 +1156,9 @@ class XimalayaApi(
         }
     }.filter { it.id > 0 && it.title.isNotBlank() }
 
-    private fun requireCookie(action: String) {
-        if (cookieProvider().isNullOrBlank()) throw ApiException("先扫码登录，才能$action", 401)
-    }
+    private fun requireCookie(action: String): String =
+        cookieProvider()?.takeIf { it.isNotBlank() }
+            ?: throw ApiException("先扫码登录，才能$action", 401)
 
     private fun checkRet(json: JSONObject, action: String) {
         if (!json.has("ret")) {
@@ -1087,6 +1192,74 @@ class XimalayaApi(
         cookieOverride: String? = null,
         userAgent: String = UA_WEB,
     ): JSONObject = parseJson(getRaw(url, referer, signed, sendCookie, cookieOverride, userAgent).text)
+
+    /** 表单 POST（进度回写用）：不跟随重定向，响应封顶，错误带 HTTP 码。 */
+    private suspend fun postFormJson(
+        url: String,
+        params: Map<String, String>,
+        cookie: String,
+        userAgent: String,
+        referer: String? = null,
+        action: String = "进度同步",
+    ): JSONObject = withContext(Dispatchers.IO) {
+        val body = params.entries.joinToString("&") {
+            "${URLEncoder.encode(it.key, "UTF-8")}=${URLEncoder.encode(it.value, "UTF-8")}"
+        }.toByteArray(Charsets.UTF_8)
+        val conn = (URL(url).openConnection() as HttpURLConnection).apply {
+            requestMethod = "POST"
+            connectTimeout = 10_000
+            readTimeout = 15_000
+            instanceFollowRedirects = false
+            doOutput = true
+            setRequestProperty("User-Agent", userAgent)
+            setRequestProperty("Accept", "*/*")
+            setRequestProperty("Content-Type", "application/x-www-form-urlencoded")
+            if (!referer.isNullOrBlank()) setRequestProperty("Referer", referer)
+            setRequestProperty("Cookie", cookie)
+        }
+        try {
+            conn.outputStream.use { it.write(body) }
+            val code = conn.responseCode
+            val stream = if (code in 200..399) conn.inputStream else conn.errorStream
+            val text = stream?.let { input ->
+                val out = java.io.ByteArrayOutputStream()
+                val buf = ByteArray(32 * 1024)
+                var total = 0
+                input.use {
+                    while (true) {
+                        val n = it.read(buf)
+                        if (n <= 0) break
+                        total += n
+                        if (total > 2 * 1024 * 1024) {
+                            throw ApiException("平台返回异常，可能被风控或接口已变更。稍后再试")
+                        }
+                        out.write(buf, 0, n)
+                    }
+                }
+                String(out.toByteArray(), Charsets.UTF_8)
+            } ?: ""
+            if (code !in 200..299) {
+                throw ApiException(
+                    when (code) {
+                        401, 403 -> "登录已失效或被平台风控。重新扫码登录后再试"
+                        404, 405 -> "平台${action}接口已变更，暂时不能${action}"
+                        429 -> "请求太频繁，被平台限流了。稍后再试"
+                        else -> "${action}失败（HTTP $code），稍后再试"
+                    },
+                    code,
+                )
+            }
+            parseJson(text)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: SocketTimeoutException) {
+            throw ApiException("网络超时，${action}稍后重试")
+        } catch (e: UnknownHostException) {
+            throw ApiException("网络连接失败，${action}稍后重试")
+        } finally {
+            conn.disconnect()
+        }
+    }
 
     private fun parseJson(text: String): JSONObject = try {
         JSONObject(text)

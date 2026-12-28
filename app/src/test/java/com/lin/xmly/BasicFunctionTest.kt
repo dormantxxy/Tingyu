@@ -5,6 +5,13 @@ import com.lin.xmly.api.Track
 import com.lin.xmly.data.DownloadStore
 import com.lin.xmly.api.XimalayaApi
 import com.lin.xmly.data.HistoryStore
+import com.lin.xmly.ui.vipRemainingText
+import com.lin.xmly.data.AudioEffectPreset
+import com.lin.xmly.player.applySkipIntro
+import com.lin.xmly.player.eqGainMb
+import com.lin.xmly.player.shouldSkipOutro
+import com.lin.xmly.player.virtualizerStrength
+import org.junit.Assert.assertNull
 import org.json.JSONArray
 import kotlinx.coroutines.delay
 import org.junit.Assert.assertEquals
@@ -155,6 +162,41 @@ class BasicFunctionTest {
         assertTrue(DownloadStore.isAudioHeader("ID3".toByteArray() + ByteArray(8)))
         assertFalse(DownloadStore.isAudioHeader("<html>error".toByteArray()))
         assertFalse(DownloadStore.isAudioHeader("{\"ret\":401}".toByteArray()))
+    }
+
+    @Test
+    fun vipRemainingTextHandlesSecondsMillisAndUnknown() {
+        val now = 1_767_000_000_000L // 固定时刻，避免日期随运行日漂移
+        val day = 24L * 3600 * 1000
+        // 毫秒到期时间：剩余整天数 + 到期日
+        assertTrue(vipRemainingText(now + 23 * day, now)!!.startsWith("剩余 23 天 · "))
+        // 秒级到期时间同样识别
+        assertTrue(vipRemainingText((now + 23 * day) / 1000, now)!!.startsWith("剩余 23 天 · "))
+        assertTrue(vipRemainingText(now + 5 * 3600_000L, now)!!.startsWith("剩余 5 小时 · "))
+        assertTrue(vipRemainingText(now + 30 * 60_000L, now)!!.startsWith("剩余不到 1 小时"))
+        assertEquals("VIP 已过期", vipRemainingText(now - day, now))
+        // 平台没给到期时间不编造
+        assertNull(vipRemainingText(0, now))
+    }
+
+    @Test
+    fun audioEffectPresetsAndSkipIntroOutro() {
+        // 助眠压高频、人声提中高频、环绕开虚拟环绕
+        assertTrue(eqGainMb(AudioEffectPreset.SLEEP, 12000) < 0)
+        assertTrue(eqGainMb(AudioEffectPreset.VOCAL, 2000) > 0)
+        assertEquals(0, eqGainMb(AudioEffectPreset.OFF, 2000))
+        assertTrue(virtualizerStrength(AudioEffectPreset.SURROUND) > 0)
+        assertEquals(0, virtualizerStrength(AudioEffectPreset.SLEEP).toInt())
+        // 片头：断点在片头内跳过，已过片头不动，短集不跳
+        assertEquals(30_000L, applySkipIntro(0, 1_800_000, 30))
+        assertEquals(45_000L, applySkipIntro(45_000, 1_800_000, 30))
+        assertEquals(0L, applySkipIntro(0, 35_000, 30))
+        assertEquals(0L, applySkipIntro(0, 1_800_000, 0))
+        // 片尾：剩余进入片尾且播过一半才跳
+        assertTrue(shouldSkipOutro(1_780_000, 1_800_000, 30))
+        assertFalse(shouldSkipOutro(1_700_000, 1_800_000, 30))
+        assertFalse(shouldSkipOutro(20_000, 40_000, 30))
+        assertFalse(shouldSkipOutro(1_780_000, 1_800_000, 0))
     }
 
     @Test

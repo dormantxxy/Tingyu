@@ -8,6 +8,9 @@ import android.content.Context
  */
 enum class AudioQuality { HIGH, STANDARD, DATA_SAVER }
 
+/** 音效预设：助眠（压高频）/清澈人声（提中高频）/环绕（虚拟环绕）。 */
+enum class AudioEffectPreset { OFF, SLEEP, VOCAL, SURROUND }
+
 /**
  * 基础设置本机持久化（音质、诊断日志开关、Bug 反馈草稿与匿名安装 ID）。
  * 外观模式在 ThemeStore，离线缓存文件在 DownloadStore。
@@ -23,6 +26,27 @@ class SettingsStore(context: Context) {
         }.getOrDefault(AudioQuality.HIGH)
         set(value) = prefs.edit().putString(KEY_QUALITY, value.name).apply()
 
+    var audioEffect: AudioEffectPreset
+        get() = runCatching {
+            AudioEffectPreset.valueOf(
+                prefs.getString(KEY_AUDIO_EFFECT, AudioEffectPreset.OFF.name)
+                    ?: AudioEffectPreset.OFF.name
+            )
+        }.getOrDefault(AudioEffectPreset.OFF)
+        set(value) = prefs.edit().putString(KEY_AUDIO_EFFECT, value.name).apply()
+
+    /** 跳过片头秒数（0=关）：新集起播位置在片头内时直接跳到该秒。 */
+    var skipIntroSec: Int
+        get() = runCatching { prefs.getInt(KEY_SKIP_INTRO, 0) }.getOrDefault(0)
+            .coerceIn(0, 300)
+        set(value) = prefs.edit().putInt(KEY_SKIP_INTRO, value.coerceIn(0, 300)).apply()
+
+    /** 跳过片尾秒数（0=关）：剩余时长进入片尾时自动下一集。 */
+    var skipOutroSec: Int
+        get() = runCatching { prefs.getInt(KEY_SKIP_OUTRO, 0) }.getOrDefault(0)
+            .coerceIn(0, 300)
+        set(value) = prefs.edit().putInt(KEY_SKIP_OUTRO, value.coerceIn(0, 300)).apply()
+
     /**
      * 诊断日志开关：默认关，平时不生成日志；遇到 Bug 时用户打开、
      * 复现一次，提交反馈自动附带本次日志（DiagnosticsLog）。
@@ -34,6 +58,32 @@ class SettingsStore(context: Context) {
         set(value) {
             // 关键键 commit：开关刚打开进程就被杀也不能丢（复现 Bug 靠它）。
             prefs.edit().putBoolean(KEY_DIAGNOSTICS_LOG, value).commit()
+        }
+
+    /**
+     * 播放进度回写官方云端历史开关：默认开（2026-12-28 lin 改定）。
+     * 网页端只有只读历史接口，回写要走非官方上报路径，有账号风控
+     * 风险；用户可在设置里关闭，关时只存本机断点。
+     */
+    var cloudProgressWritebackEnabled: Boolean
+        get() = runCatching { prefs.getBoolean(KEY_CLOUD_WRITEBACK, true) }
+            .getOrDefault(true)
+        set(value) {
+            prefs.edit().putBoolean(KEY_CLOUD_WRITEBACK, value).commit()
+        }
+
+    /**
+     * 进度回写设备标识：扫码 Cookie 里通常没有官方 App 的原设备 ID，
+     * 本机生成一个 UUID 持久化复用，避免每次上报换设备触发风控。
+     */
+    val progressSyncDeviceId: String
+        get() {
+            val existing = runCatching { prefs.getString(KEY_SYNC_DEVICE_ID, null) }
+                .getOrNull()?.trim().orEmpty()
+            if (existing.matches(Regex("[A-Za-z0-9_.:\\-]{1,128}"))) return existing
+            val created = java.util.UUID.randomUUID().toString()
+            prefs.edit().putString(KEY_SYNC_DEVICE_ID, created).commit()
+            return created
         }
 
     /** Bug 反馈草稿：输入即存本机，提交成功后清空，失败保留重试。 */
@@ -68,7 +118,12 @@ class SettingsStore(context: Context) {
 
     private companion object {
         const val KEY_QUALITY = "audio_quality"
+        const val KEY_AUDIO_EFFECT = "audio_effect_preset"
+        const val KEY_SKIP_INTRO = "skip_intro_sec"
+        const val KEY_SKIP_OUTRO = "skip_outro_sec"
         const val KEY_DIAGNOSTICS_LOG = "diagnostics_log_enabled"
+        const val KEY_CLOUD_WRITEBACK = "cloud_progress_writeback_enabled"
+        const val KEY_SYNC_DEVICE_ID = "progress_sync_device_id"
         const val KEY_FEEDBACK = "feedback_draft"
         const val KEY_FEEDBACK_AT = "feedback_saved_at"
         const val KEY_FEEDBACK_INSTALL = "feedback_install_id"

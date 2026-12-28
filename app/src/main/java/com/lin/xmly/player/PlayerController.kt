@@ -20,6 +20,7 @@ import androidx.media3.session.SessionToken
 import com.google.common.util.concurrent.MoreExecutors
 import com.lin.xmly.api.Track
 import com.lin.xmly.data.PlaybackPrefs
+import com.lin.xmly.data.SettingsStore
 import com.lin.xmly.data.QueueKind
 import com.lin.xmly.data.QueueSnapshot
 import com.lin.xmly.data.QueueStore
@@ -814,7 +815,14 @@ class PlayerController(context: Context, connectService: Boolean = true) {
             explicitStart ?: resumePositionFor?.invoke(track) ?: 0L,
             track.durationSec * 1000L,
             explicit = explicitStart != null,
-        )
+        ).let { resume ->
+            // 跳过片头：无显式位置且断点还在片头内时跳到片头后；
+            // 继续收听卡片的精确位置不覆盖。
+            if (explicitStart == null) applySkipIntro(
+                resume, track.durationSec * 1000L,
+                SettingsStore(appContext).skipIntroSec,
+            ) else resume
+        }
         positionMs = capturedResume
         // 先用曲目自带时长占位，解析/缓冲期间不再显示 --:--
         durationMs = if (track.durationSec > 0) track.durationSec * 1000L else 0L

@@ -175,6 +175,10 @@ class UiAuditScreenshotTest {
         assertTrue("迷你播放器+底栏不应深灰", bottomBarBrightness(withMini) > 170)
         tap(decor, 540f, h - 330f) // 迷你播放器
         render(decor, "audit-04c-player-from-mini.png")
+        // 播放页点「节目列表」进专辑页（2026-12-29 用户反馈此步闪退：
+        // 专辑页在 backdrop 捕获层内又 drawBackdrop 同一层自引用）。
+        tap(decor, 210f, h - 80f) // 节目列表格
+        render(decor, "audit-04d-album-from-player.png")
 
         val tracks = (1..8).map {
             Track(it.toLong(), 1, "第${it}集 示例节目标题", 1800 + it * 60, 12345, isPaid = it == 3)
@@ -185,7 +189,7 @@ class UiAuditScreenshotTest {
                     AlbumScreen(SampleAlbums[0], tracks, false, null, currentTrackId = 2,
                         onBack = {}, onPlayTrack = {}, onLoadMore = {}, canLoadMore = true,
                         cachedIds = setOf(1L), downloadProgress = mapOf(3L to 0.45f),
-                        onToggleDownload = {}, onOpenComments = {})
+                        onToggleDownload = {}, onBatchDownload = {}, onOpenComments = {})
                 }
             }
         }
@@ -222,7 +226,8 @@ class UiAuditScreenshotTest {
                 Box(Modifier.fillMaxSize().background(XmlyColors.Bg)) {
                     MineScreen(
                         loggedIn = true,
-                        profile = UserProfile(123456, "示例听友", null, true, 0),
+                        profile = UserProfile(123456, "示例听友", null, true,
+                            System.currentTimeMillis() + 23L * 24 * 3600 * 1000),
                         uid = "123456", qrImageBase64 = null, qrMessage = null,
                         onRefreshQr = {}, cookieDraft = "", onCookieDraftChange = {},
                         onSaveCookie = {}, onClearCookie = {}, onSync = {}, syncing = false,
@@ -361,6 +366,10 @@ class UiAuditScreenshotTest {
                         versionName = "0.4.0",
                         onCheckUpdate = {},
                         onOpenFeedback = {},
+                        cloudWritebackEnabled = true,
+                        onCloudWritebackEnabled = {},
+                        cloudWritebackStatus = "已同步到官方云端历史 · 上次 12-28 11:58",
+                        onOpenRewardDuration = {},
                         onBack = {},
                     )
                 }
@@ -424,6 +433,12 @@ class UiAuditScreenshotTest {
                         onThemeMode = {},
                         quality = com.lin.xmly.data.AudioQuality.STANDARD,
                         onQuality = {},
+                        audioEffect = com.lin.xmly.data.AudioEffectPreset.VOCAL,
+                        onAudioEffect = {},
+                        skipIntroSec = 30,
+                        onSkipIntroSec = {},
+                        skipOutroSec = 15,
+                        onSkipOutroSec = {},
                         downloadsCount = 0,
                         downloadsTotalBytes = 0,
                         onClearDownloads = {},

@@ -115,50 +115,82 @@ private const val BITMAP_CACHE_MAX_BYTES = 48L * 1024 * 1024
 private val coverNegativeCache = mutableMapOf<String, Long>()
 private val coverLocks = java.util.concurrent.ConcurrentHashMap<String, Any>()
 
-private fun cachedBitmap(url: String): Bitmap? = synchronized(bitmapCache) {
-    bitmapCache[url]
+/**
+ * 封面按显示尺寸分档解码（2026-12-29 修复划走回来重加载）：
+ * 旧版所有封面统一解到 1400px，一张约 7.8MB，48MB 缓存只装得下
+ * 约 6 张，列表划走几屏就被 LRU 挤掉、划回来重新走网络。
+ * 小图（行/迷你播放器）解 192 档约 0.15MB，缓存能装几百张。
+ */
+internal fun coverBucketPx(displayPx: Int): Int = when {
+    displayPx <= 192 -> 192
+    displayPx <= 384 -> 384
+    displayPx <= 768 -> 768
+    else -> 1024
 }
 
-private fun putBitmap(url: String, bmp: Bitmap) {
+internal fun coverSampleSize(srcW: Int, srcH: Int, targetPx: Int): Int {
+    var sample = 1
+    while (maxOf(srcW, srcH) / (sample * 2) >= targetPx) sample *= 2
+    return sample
+}
+
+private fun cacheKey(url: String, bucketPx: Int) = "$url@$bucketPx"
+
+/** 取缓存：优先不小于目标档的（大图缩小显示不糊），没有再拿小档垫底。 */
+private fun cachedBitmap(url: String, bucketPx: Int): Bitmap? = synchronized(bitmapCache) {
+    for (b in listOf(1024, 768, 384, 192)) {
+        if (b >= bucketPx) bitmapCache[cacheKey(url, b)]?.let { return it }
+    }
+    for (b in listOf(768, 384, 192)) {
+        if (b < bucketPx) bitmapCache[cacheKey(url, b)]?.let { return it }
+    }
+    null
+}
+
+private fun hasCachedAtLeast(url: String, bucketPx: Int): Boolean = synchronized(bitmapCache) {
+    listOf(1024, 768, 384, 192).any { it >= bucketPx && bitmapCache.containsKey(cacheKey(url, it)) }
+}
+
+private fun putBitmap(key: String, bmp: Bitmap) {
     synchronized(bitmapCache) {
-        bitmapCache.remove(url)?.let { bitmapCacheBytes -= it.allocationByteCount }
-        bitmapCache[url] = bmp
+        bitmapCache.remove(key)?.let { bitmapCacheBytes -= it.allocationByteCount }
+        bitmapCache[key] = bmp
         bitmapCacheBytes += bmp.allocationByteCount
         val iterator = bitmapCache.entries.iterator()
         while (bitmapCacheBytes > BITMAP_CACHE_MAX_BYTES && iterator.hasNext()) {
             val eldest = iterator.next()
-            if (eldest.key == url) break
+            if (eldest.key == key) break
             bitmapCacheBytes -= eldest.value.allocationByteCount
             iterator.remove()
         }
     }
 }
 
-private fun loadCoverBitmap(url: String): Bitmap? {
-    cachedBitmap(url)?.let { return it }
+private fun loadCoverBitmap(url: String, bucketPx: Int): Bitmap? {
+    if (hasCachedAtLeast(url, bucketPx)) return cachedBitmap(url, bucketPx)
     val now = System.currentTimeMillis()
     synchronized(coverNegativeCache) {
         val failedAt = coverNegativeCache[url]
-        if (failedAt != null && now - failedAt < 5 * 60_000) return null
+        if (failedAt != null && now - failedAt < 5 * 60_000) return cachedBitmap(url, bucketPx)
     }
     // 同一封面多处同时出现时只发一个请求，其余等结果。
     val lock = coverLocks.computeIfAbsent(url) { Any() }
     synchronized(lock) {
-        cachedBitmap(url)?.let { return it }
-        val bmp = fetchCoverBitmap(url)
+        if (hasCachedAtLeast(url, bucketPx)) return cachedBitmap(url, bucketPx)
+        val bmp = fetchCoverBitmap(url, bucketPx)
         if (bmp == null) {
             synchronized(coverNegativeCache) {
                 if (coverNegativeCache.size > 200) coverNegativeCache.clear()
                 coverNegativeCache[url] = System.currentTimeMillis()
             }
-        } else {
-            putBitmap(url, bmp)
+            return cachedBitmap(url, bucketPx)
         }
+        putBitmap(cacheKey(url, bucketPx), bmp)
         return bmp
     }
 }
 
-private fun fetchCoverBitmap(url: String): Bitmap? {
+private fun fetchCoverBitmap(url: String, bucketPx: Int): Bitmap? {
     val conn = URL(url).openConnection() as HttpURLConnection
     conn.connectTimeout = 8000; conn.readTimeout = 10000
     conn.instanceFollowRedirects = true
@@ -185,12 +217,11 @@ private fun fetchCoverBitmap(url: String): Bitmap? {
             out.toByteArray()
         }
         if (bytes.isEmpty()) return null
-        // 大卡/播放页封面降采样到 1400px 内，省内存不糊；尺寸异常直接拒。
+        // 按显示尺寸档降采样（小图不解大图，缓存才装得下）；尺寸异常直接拒。
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
         if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
-        var sample = 1
-        while (maxOf(bounds.outWidth, bounds.outHeight) / (sample * 2) >= 1400) sample *= 2
+        val sample = coverSampleSize(bounds.outWidth, bounds.outHeight, bucketPx)
         return BitmapFactory.decodeByteArray(
             bytes, 0, bytes.size,
             BitmapFactory.Options().apply { inSampleSize = sample },
@@ -203,22 +234,33 @@ private fun fetchCoverBitmap(url: String): Bitmap? {
 @Composable
 fun CoverImage(url: String?, modifier: Modifier = Modifier, corner: Dp = XmlyRadius.CoverSmall, placeholderIconSize: Dp = 26.dp) {
     val cleanUrl = url?.trim()?.takeIf { it.startsWith("http") }
-    var bitmap by remember(cleanUrl) {
-        mutableStateOf(cleanUrl?.let { cachedBitmap(it) })
-    }
-    LaunchedEffect(cleanUrl) {
-        if (cleanUrl != null && bitmap == null) {
-            bitmap = try {
-                withContext(Dispatchers.IO) { loadCoverBitmap(cleanUrl) }
-            } catch (e: kotlinx.coroutines.CancellationException) {
-                throw e
-            } catch (_: Exception) {
-                null
+    // 先量到真实显示尺寸再定解码档；划走回来时 remember 重建，
+    // 同步命中缓存直接显示，不闪占位、不重走网络。
+    var bucketPx by remember(cleanUrl) { mutableStateOf(0) }
+    // 同步垫底：缓存里有任一档先显示，尺寸定档后再按需补大档
+    val initialCached = remember(cleanUrl) { cleanUrl?.let { cachedBitmap(it, 192) } }
+    var bitmap by remember(cleanUrl) { mutableStateOf(initialCached) }
+    LaunchedEffect(cleanUrl, bucketPx) {
+        if (cleanUrl != null && bucketPx > 0) {
+            cachedBitmap(cleanUrl, bucketPx)?.let { bitmap = it }
+            if (!hasCachedAtLeast(cleanUrl, bucketPx)) {
+                val loaded = try {
+                    withContext(Dispatchers.IO) { loadCoverBitmap(cleanUrl, bucketPx) }
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    null
+                }
+                if (loaded != null) bitmap = loaded
             }
         }
     }
     Box(
         modifier = modifier
+            .onSizeChanged { size ->
+                val bucket = coverBucketPx(maxOf(size.width, size.height))
+                if (bucket != bucketPx) bucketPx = bucket
+            }
             .clip(RoundedCornerShape(corner))
             .background(
                 Brush.linearGradient(
@@ -229,8 +271,11 @@ fun CoverImage(url: String?, modifier: Modifier = Modifier, corner: Dp = XmlyRad
     ) {
         val bmp = bitmap
         if (bmp != null) {
-            // 真封面到达时 SinOut 淡入 + 1.04→1 轻落位，不硬切
-            val coverAlpha = remember(cleanUrl) { Animatable(0f) }
+            // 真封面首次到达时淡入；缓存命中（划走回来）直接满透明度，
+            // 不重播淡入装成重新加载
+            val coverAlpha = remember(cleanUrl) {
+                Animatable(if (initialCached != null) 1f else 0f)
+            }
             LaunchedEffect(cleanUrl) { coverAlpha.animateTo(1f, XmlyMotion.fadeInSpec(320)) }
             Image(
                 bitmap = bmp.asImageBitmap(),

@@ -1,6 +1,8 @@
 package com.lin.xmly
 
 import com.lin.xmly.api.XimalayaApi
+import com.lin.xmly.ui.coverBucketPx
+import com.lin.xmly.ui.coverSampleSize
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
@@ -47,5 +49,19 @@ class CoverUrlTest {
         )
         assertNull(XimalayaApi.extractCoverUrl(JSONObject("""{"cover_path":"  "}""")))
         assertNull(XimalayaApi.extractCoverUrl(JSONObject("""{}""")))
+    }
+
+    @Test
+    fun coverDecodesByDisplayBucketNotFullSize() {
+        // 行内小图 60dp@3x=180px 走 192 档，缓存装得下几百张，
+        // 不再统一解 1400px 划走几屏就被挤掉重加载
+        assertEquals(192, coverBucketPx(180))
+        assertEquals(384, coverBucketPx(300))
+        assertEquals(768, coverBucketPx(700))
+        assertEquals(1024, coverBucketPx(1080))
+        // 1400px 源图解 192 档采样 4 倍得 350px，内存约 0.5MB
+        assertEquals(4, coverSampleSize(1400, 1400, 192))
+        assertEquals(1, coverSampleSize(1400, 1400, 1024))
+        assertEquals(2, coverSampleSize(1400, 1400, 384))
     }
 }

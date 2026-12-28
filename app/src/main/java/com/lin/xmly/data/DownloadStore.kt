@@ -5,7 +5,9 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import com.lin.xmly.api.ApiException
 import com.lin.xmly.api.Track
+import com.lin.xmly.api.XimalayaApi
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.CancellationException
@@ -33,12 +35,22 @@ data class CachedTrack(
 )
 
 /**
- * 单集离线缓存：点哪集缓存哪集，不做整专辑批量下载。
+ * 离线缓存：可单集缓存，也可批量缓存专辑页已加载的集。
  * 音频文件存 filesDir/downloads/<trackId>.audio，元数据存 prefs；
  * 播放时 PlayerController 先问这里，命中走本地文件，断网可播。
  * 只缓存服务端按账号权限下发的地址（resolvePlayUrl 已做授权判断），
  * 试听片段/无权限集会在解析阶段被拒，不会落盘。
  */
+/** 批量缓存结果分类：无权限集跳过，不当网络失败刷屏。 */
+object BatchCachePolicy {
+    fun isUnauthorized(error: Throwable?): Boolean {
+        if (error is ApiException && error.ret == XimalayaApi.RET_PREVIEW_ONLY) return true
+        val msg = error?.message.orEmpty()
+        return listOf("付费", "VIP", "试听", "未购买", "需要登录", "登录后播放")
+            .any { msg.contains(it, ignoreCase = true) }
+    }
+}
+
 class DownloadStore(
     context: Context,
     private val qualityProvider: () -> AudioQuality = { AudioQuality.HIGH },
@@ -106,10 +118,12 @@ class DownloadStore(
         track: Track,
         albumTitle: String,
         coverUrl: String?,
+        reportError: Boolean = true,
+        onFinished: ((Boolean, Throwable?) -> Unit)? = null,
         resolveUrl: suspend (Track) -> String,
     ) {
         if (isCached(track.id) || isDownloading(track.id)) return
-        lastError = null
+        if (reportError) lastError = null
         // 音质档在下载开始时捕获：解析地址用的就是这一档；下载途中
         // 用户改设置，完成时再取会把旧档文件标成新档、播放误判命中。
         val capturedQuality = runCatching { qualityProvider() }
@@ -147,16 +161,19 @@ class DownloadStore(
                 // 新条目落盘即新权威表（损坏原串已在隔离备份里）。
                 metadataCorrupt = false
                 save()
+                onFinished?.invoke(true, null)
             } catch (e: CancellationException) {
                 // 用户取消/清空不是失败，不报错误；part 文件由 fetch 清理。
+                onFinished?.invoke(false, e)
                 throw e
             } catch (e: Exception) {
                 // 失败（非取消）清掉自己这一代的 .part，不留残文件占空间；
                 // 文件名带代次，删的必是自己的，不碰重下的新任务。
                 File(dir, "${track.id}.$generation.part").delete()
-                if (generations[track.id] == generation) {
+                if (reportError && generations[track.id] == generation) {
                     lastError = e.message ?: "缓存失败，检查网络后重试"
                 }
+                onFinished?.invoke(false, e)
             } finally {
                 // 只清自己这一代的进度/job，取消后重下的新任务不受影响。
                 if (generations[track.id] == generation) {

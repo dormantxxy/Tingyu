@@ -47,6 +47,7 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.lin.xmly.data.AudioEffectPreset
 import com.lin.xmly.data.AudioQuality
 import com.lin.xmly.data.ThemeMode
 import com.lin.xmly.data.formatBytes
@@ -75,6 +76,12 @@ fun SettingsScreen(
     onThemeMode: ((ThemeMode) -> Unit)?,
     quality: AudioQuality,
     onQuality: (AudioQuality) -> Unit,
+    audioEffect: AudioEffectPreset = AudioEffectPreset.OFF,
+    onAudioEffect: ((AudioEffectPreset) -> Unit)? = null,
+    skipIntroSec: Int = 0,
+    onSkipIntroSec: ((Int) -> Unit)? = null,
+    skipOutroSec: Int = 0,
+    onSkipOutroSec: ((Int) -> Unit)? = null,
     downloadsCount: Int,
     downloadsTotalBytes: Long,
     onClearDownloads: (() -> Unit)?,
@@ -87,6 +94,10 @@ fun SettingsScreen(
     onOpenFeedback: (() -> Unit)? = null,
     diagnosticsLogEnabled: Boolean = false,
     onDiagnosticsLogEnabled: ((Boolean) -> Unit)? = null,
+    cloudWritebackEnabled: Boolean = true,
+    onCloudWritebackEnabled: ((Boolean) -> Unit)? = null,
+    cloudWritebackStatus: String = "已打开：播放进度会同步回官方云端历史",
+    onOpenRewardDuration: (() -> Unit)? = null,
     bottomInset: androidx.compose.ui.unit.Dp = 190.dp,
     onBack: () -> Unit,
 ) {
@@ -188,6 +199,85 @@ fun SettingsScreen(
                     }
                 }
             }
+        }
+        Spacer(Modifier.height(28.dp))
+
+        // 音效与跳过：预设即时生效；片头/片尾秒数点行循环切换
+        SettingsSection("音效与跳过", "即时生效")
+        Spacer(Modifier.height(12.dp))
+        SettingsCard {
+            listOf(
+                AudioEffectPreset.OFF to ("原声" to "不加任何音效"),
+                AudioEffectPreset.SLEEP to ("助眠" to "压低高频，声音更柔和"),
+                AudioEffectPreset.VOCAL to ("清澈人声" to "提人声清晰度，压低频浑浊"),
+                AudioEffectPreset.SURROUND to ("环绕" to "虚拟环绕声场，耳机更明显"),
+            ).forEachIndexed { index, (value, texts) ->
+                if (index > 0) SettingsDivider()
+                val selected = audioEffect == value
+                Row(
+                    Modifier.fillMaxWidth()
+                        .pressClickable(scale = 0.99f) { onAudioEffect?.invoke(value) }
+                        .padding(horizontal = 16.dp, vertical = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text(texts.first, style = XmlyType.BodyRegular,
+                            fontWeight = FontWeight.Medium, color = XmlyColors.TextPrimary)
+                        Spacer(Modifier.height(2.dp))
+                        Text(texts.second, style = XmlyType.Meta, color = XmlyColors.TextSecondary)
+                    }
+                    Spacer(Modifier.width(12.dp))
+                    Box(
+                        Modifier.size(22.dp).clip(CircleShape)
+                            .background(if (selected) XmlyColors.Accent else XmlyColors.ChipBg),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        if (selected) {
+                            Box(Modifier.size(8.dp).clip(CircleShape).background(Color.White))
+                        }
+                    }
+                }
+            }
+            SettingsDivider()
+            SettingsRow(
+                title = "跳过片头",
+                subtitle = "新集起播自动跳过开头",
+                action = if (skipIntroSec > 0) "$skipIntroSec 秒" else "关",
+            ) {
+                val options = listOf(0, 15, 30, 60, 90)
+                val next = options[(options.indexOf(skipIntroSec) + 1) % options.size]
+                onSkipIntroSec?.invoke(next)
+            }
+            SettingsDivider()
+            SettingsRow(
+                title = "跳过片尾",
+                subtitle = "剩余进入片尾自动下一集",
+                action = if (skipOutroSec > 0) "$skipOutroSec 秒" else "关",
+            ) {
+                val options = listOf(0, 15, 30, 60)
+                val next = options[(options.indexOf(skipOutroSec) + 1) % options.size]
+                onSkipOutroSec?.invoke(next)
+            }
+        }
+        Spacer(Modifier.height(28.dp))
+
+        // 账号同步与权益：进度回写默认开（非官方上报路径，有风控风险，
+        // 用户可在设置里关闭）；看视频领时长去官方 App 真看真领，
+        // 本 App 不代领、不伪造广告完成。
+        SettingsSection("账号同步与权益", "进度同步 · 领时长")
+        Spacer(Modifier.height(12.dp))
+        SettingsCard {
+            CloudWritebackRow(
+                enabled = cloudWritebackEnabled,
+                status = cloudWritebackStatus,
+                onEnabledChange = onCloudWritebackEnabled,
+            )
+            SettingsDivider()
+            SettingsRow(
+                title = "看视频领时长",
+                subtitle = "打开官方喜马拉雅完成广告任务，时长到账后回听屿刷新账号",
+                action = if (onOpenRewardDuration != null) "打开" else null,
+            ) { onOpenRewardDuration?.invoke() }
         }
         Spacer(Modifier.height(28.dp))
 
@@ -730,6 +820,43 @@ private fun SettingsRow(
     }
 }
 
+
+/**
+ * 进度回写开关行：默认开。听屿播放进度同步回官方云端历史，
+ * 官方 App 能接着听；走非官方上报路径，有账号风控风险，状态行
+ * 如实显示待同步/已同步/失败原因，不假装成功。
+ */
+@Composable
+private fun CloudWritebackRow(
+    enabled: Boolean,
+    status: String,
+    onEnabledChange: ((Boolean) -> Unit)?,
+) {
+    Row(
+        Modifier.fillMaxWidth()
+            .then(
+                if (onEnabledChange != null)
+                    Modifier.pressClickable(scale = 0.99f) { onEnabledChange(!enabled) }
+                else Modifier
+            )
+            .padding(horizontal = 16.dp, vertical = 14.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(Modifier.weight(1f)) {
+            Text("进度同步到官方", style = XmlyType.BodyRegular,
+                fontWeight = FontWeight.Medium, color = XmlyColors.TextPrimary)
+            Spacer(Modifier.height(2.dp))
+            Text(
+                if (enabled) status
+                else "已关闭，只存本机断点；打开后同步回官方云端历史，有账号风控风险",
+                style = XmlyType.Meta, color = XmlyColors.TextSecondary,
+                lineHeight = 18.sp,
+            )
+        }
+        Spacer(Modifier.width(12.dp))
+        DiagnosticsLogSwitch(enabled = enabled, onEnabledChange = onEnabledChange)
+    }
+}
 
 /**
  * 诊断日志开关行（设置页帮助与反馈卡）：整行可点切换。
