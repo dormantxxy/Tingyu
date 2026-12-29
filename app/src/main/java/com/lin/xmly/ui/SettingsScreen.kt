@@ -25,6 +25,9 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -50,7 +53,9 @@ import androidx.compose.ui.unit.sp
 import com.lin.xmly.data.AudioEffectPreset
 import com.lin.xmly.data.AudioQuality
 import com.lin.xmly.data.ThemeMode
+import com.lin.xmly.data.MAX_SKIP_SEC
 import com.lin.xmly.data.formatBytes
+import com.lin.xmly.player.parseSkipSeconds
 import com.lin.xmly.feedback.FeedbackClient
 import com.lin.xmly.feedback.FeedbackInput
 import com.lin.xmly.feedback.MyFeedback
@@ -101,6 +106,10 @@ fun SettingsScreen(
     bottomInset: androidx.compose.ui.unit.Dp = 190.dp,
     onBack: () -> Unit,
 ) {
+    var editingSkip by remember { mutableStateOf<String?>(null) }
+    // 音效与跳过分开折叠（2026-12-29 lin 要求整理）：音效默认展开、跳过默认收起
+    var audioExpanded by remember { mutableStateOf(true) }
+    var skipExpanded by remember { mutableStateOf(false) }
     var confirmClearCache by remember { mutableStateOf(false) }
     var confirmClearHistory by remember { mutableStateOf(false) }
     // 两段确认 4 秒不点自动取消；条数清零后确认态一并复位，
@@ -202,15 +211,26 @@ fun SettingsScreen(
         }
         Spacer(Modifier.height(28.dp))
 
-        // 音效与跳过：预设即时生效；片头/片尾秒数点行循环切换
-        SettingsSection("音效与跳过", "即时生效")
+        // 音效（独立折叠）：预设即时生效
+        CollapsibleSettingsSection(
+            title = "音效",
+            summary = when (audioEffect) {
+                AudioEffectPreset.OFF -> "原声"
+                AudioEffectPreset.SLEEP -> "助眠"
+                AudioEffectPreset.VOCAL -> "清澈人声"
+                AudioEffectPreset.SURROUND -> "环绕"
+            },
+            expanded = audioExpanded,
+            onToggle = { audioExpanded = !audioExpanded },
+        )
+        if (audioExpanded) {
         Spacer(Modifier.height(12.dp))
         SettingsCard {
             listOf(
                 AudioEffectPreset.OFF to ("原声" to "不加任何音效"),
-                AudioEffectPreset.SLEEP to ("助眠" to "压低高频，声音更柔和"),
-                AudioEffectPreset.VOCAL to ("清澈人声" to "提人声清晰度，压低频浑浊"),
-                AudioEffectPreset.SURROUND to ("环绕" to "虚拟环绕声场，耳机更明显"),
+                AudioEffectPreset.SLEEP to ("助眠" to "大幅压低高频，声音明显变闷变柔"),
+                AudioEffectPreset.VOCAL to ("清澈人声" to "大幅提人声清晰度并提响度"),
+                AudioEffectPreset.SURROUND to ("环绕" to "虚拟环绕加低音增强，耳机更明显"),
             ).forEachIndexed { index, (value, texts) ->
                 if (index > 0) SettingsDivider()
                 val selected = audioEffect == value
@@ -238,26 +258,39 @@ fun SettingsScreen(
                     }
                 }
             }
-            SettingsDivider()
-            SettingsRow(
+        }
+        }
+        Spacer(Modifier.height(28.dp))
+
+        // 跳过片头片尾（独立折叠）：秒数用户自定义输入，不要预设档位
+        CollapsibleSettingsSection(
+            title = "跳过片头片尾",
+            summary = "片头 ${if (skipIntroSec > 0) "$skipIntroSec 秒" else "关"} · " +
+                "片尾 ${if (skipOutroSec > 0) "$skipOutroSec 秒" else "关"}",
+            expanded = skipExpanded,
+            onToggle = { skipExpanded = !skipExpanded },
+        )
+        if (skipExpanded) {
+        Spacer(Modifier.height(12.dp))
+        SettingsCard {
+            SkipSecondsRow(
                 title = "跳过片头",
-                subtitle = "新集起播自动跳过开头",
-                action = if (skipIntroSec > 0) "$skipIntroSec 秒" else "关",
-            ) {
-                val options = listOf(0, 15, 30, 60, 90)
-                val next = options[(options.indexOf(skipIntroSec) + 1) % options.size]
-                onSkipIntroSec?.invoke(next)
-            }
+                subtitle = "新集起播自动跳过开头，秒数自己填",
+                seconds = skipIntroSec,
+                editing = editingSkip == "intro",
+                onToggleEdit = { editingSkip = if (editingSkip == "intro") null else "intro" },
+                onSave = { onSkipIntroSec?.invoke(it); editingSkip = null },
+            )
             SettingsDivider()
-            SettingsRow(
+            SkipSecondsRow(
                 title = "跳过片尾",
-                subtitle = "剩余进入片尾自动下一集",
-                action = if (skipOutroSec > 0) "$skipOutroSec 秒" else "关",
-            ) {
-                val options = listOf(0, 15, 30, 60)
-                val next = options[(options.indexOf(skipOutroSec) + 1) % options.size]
-                onSkipOutroSec?.invoke(next)
-            }
+                subtitle = "剩余进入片尾自动下一集，秒数自己填",
+                seconds = skipOutroSec,
+                editing = editingSkip == "outro",
+                onToggleEdit = { editingSkip = if (editingSkip == "outro") null else "outro" },
+                onSave = { onSkipOutroSec?.invoke(it); editingSkip = null },
+            )
+        }
         }
         Spacer(Modifier.height(28.dp))
 
@@ -754,6 +787,158 @@ fun FeedbackScreen(
         }
         // 给浮动迷你播放器 + 底栏留白，避免最后一张卡被盖住
         Spacer(Modifier.height(bottomInset))
+    }
+}
+
+
+/**
+ * 跳过片头/片尾自定义秒数行：点行展开输入框自己填秒数（0-${'$'}MAX_SKIP_SEC），
+ * -5/+5 微调，保存才生效；填 0 或点关闭即关。不要预设档位循环切换。
+ */
+@Composable
+private fun SkipSecondsRow(
+    title: String,
+    subtitle: String,
+    seconds: Int,
+    editing: Boolean,
+    onToggleEdit: () -> Unit,
+    onSave: (Int) -> Unit,
+) {
+    var text by remember(seconds, editing) {
+        mutableStateOf(if (seconds > 0) seconds.toString() else "")
+    }
+    val parsed = parseSkipSeconds(text)
+    Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp)) {
+        Row(
+            Modifier.fillMaxWidth().pressClickable(scale = 0.99f, onClick = onToggleEdit),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(Modifier.weight(1f)) {
+                Text(title, style = XmlyType.BodyRegular, fontWeight = FontWeight.Medium,
+                    color = XmlyColors.TextPrimary)
+                Spacer(Modifier.height(2.dp))
+                Text(subtitle, style = XmlyType.Meta, color = XmlyColors.TextSecondary)
+            }
+            Spacer(Modifier.width(12.dp))
+            Box(
+                Modifier.clip(CircleShape).background(XmlyColors.ChipBg)
+                    .padding(horizontal = 14.dp, vertical = 7.dp)
+            ) {
+                Text(if (seconds > 0) "$seconds 秒" else "关",
+                    style = XmlyType.Caption, fontWeight = FontWeight.SemiBold,
+                    color = XmlyColors.TextSecondary)
+            }
+        }
+        if (editing) {
+            Spacer(Modifier.height(12.dp))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                SkipStepChip("-5") {
+                    val cur = parsed ?: 0
+                    text = (cur - 5).coerceAtLeast(0).toString()
+                }
+                Spacer(Modifier.width(10.dp))
+                Box(
+                    Modifier.weight(1f).height(48.dp)
+                        .clip(RoundedCornerShape(XmlyRadius.NestedInput))
+                        .background(XmlyColors.Bg)
+                        .border(0.5.dp, XmlyColors.CardBorder,
+                            RoundedCornerShape(XmlyRadius.NestedInput))
+                        .padding(horizontal = 14.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    if (text.isEmpty()) {
+                        Text("输入秒数", style = XmlyType.BodyRegular,
+                            color = XmlyColors.TextTertiary, textAlign = TextAlign.Center)
+                    }
+                    BasicTextField(
+                        value = text,
+                        onValueChange = { text = it.filter { c -> c.isDigit() }.take(3) },
+                        textStyle = TextStyle(fontSize = 17.sp,
+                            color = XmlyColors.TextPrimary, textAlign = TextAlign.Center),
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        singleLine = true,
+                        cursorBrush = SolidColor(XmlyColors.Accent),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+                Spacer(Modifier.width(8.dp))
+                Text("秒", style = XmlyType.BodyRegular, color = XmlyColors.TextSecondary)
+                Spacer(Modifier.width(10.dp))
+                SkipStepChip("+5") {
+                    val cur = parsed ?: 0
+                    text = (cur + 5).coerceAtMost(MAX_SKIP_SEC).toString()
+                }
+            }
+            Spacer(Modifier.height(12.dp))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Box(
+                    Modifier.clip(CircleShape).background(XmlyColors.ChipBg)
+                        .pressClickable(scale = 0.95f) { onSave(0) }
+                        .padding(horizontal = 18.dp, vertical = 9.dp)
+                ) {
+                    Text("关闭", style = XmlyType.Caption, fontWeight = FontWeight.SemiBold,
+                        color = XmlyColors.TextSecondary)
+                }
+                Spacer(Modifier.width(10.dp))
+                Text(
+                    if (parsed == null) "填 1-$MAX_SKIP_SEC 的秒数，0 为关"
+                    else if (parsed == 0) "保存后关闭"
+                    else "保存后跳过 $parsed 秒",
+                    style = XmlyType.Meta, color = XmlyColors.TextTertiary,
+                    modifier = Modifier.weight(1f),
+                )
+                Box(
+                    Modifier.clip(CircleShape)
+                        .background(if (parsed != null) XmlyColors.Accent else XmlyColors.ChipBg)
+                        .pressClickable(scale = 0.95f) { parsed?.let(onSave) }
+                        .padding(horizontal = 22.dp, vertical = 9.dp)
+                ) {
+                    Text("保存", style = XmlyType.Caption, fontWeight = FontWeight.SemiBold,
+                        color = if (parsed != null) Color.White else XmlyColors.TextTertiary)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SkipStepChip(label: String, onClick: () -> Unit) {
+    Box(
+        Modifier.size(width = 52.dp, height = 48.dp).clip(CircleShape)
+            .background(XmlyColors.ChipBg)
+            .pressClickable(scale = 0.94f, onClick = onClick),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(label, style = XmlyType.BodyRegular, fontWeight = FontWeight.SemiBold,
+            color = XmlyColors.TextSecondary)
+    }
+}
+
+
+/** 可折叠设置分区头：标题 + 当前值摘要 + 展开/收起，整行可点。 */
+@Composable
+private fun CollapsibleSettingsSection(
+    title: String,
+    summary: String,
+    expanded: Boolean,
+    onToggle: () -> Unit,
+) {
+    Row(
+        Modifier.fillMaxWidth().pressClickable(scale = 0.99f, onClick = onToggle)
+            .padding(vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(title, style = XmlyType.Section, color = XmlyColors.TextPrimary)
+        Spacer(Modifier.width(8.dp))
+        Text(summary, style = XmlyType.Caption, color = XmlyColors.TextTertiary,
+            modifier = Modifier.weight(1f))
+        Box(
+            Modifier.clip(CircleShape).background(XmlyColors.ChipBg)
+                .padding(horizontal = 12.dp, vertical = 6.dp)
+        ) {
+            Text(if (expanded) "收起" else "展开", style = XmlyType.Caption,
+                fontWeight = FontWeight.SemiBold, color = XmlyColors.TextSecondary)
+        }
     }
 }
 

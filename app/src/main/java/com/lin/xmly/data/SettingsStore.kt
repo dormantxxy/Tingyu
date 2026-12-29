@@ -11,6 +11,9 @@ enum class AudioQuality { HIGH, STANDARD, DATA_SAVER }
 /** 音效预设：助眠（压高频）/清澈人声（提中高频）/环绕（虚拟环绕）。 */
 enum class AudioEffectPreset { OFF, SLEEP, VOCAL, SURROUND }
 
+/** 跳过片头/片尾自定义秒数上限（10 分钟），0=关。 */
+const val MAX_SKIP_SEC = 600
+
 /**
  * 基础设置本机持久化（音质、诊断日志开关、Bug 反馈草稿与匿名安装 ID）。
  * 外观模式在 ThemeStore，离线缓存文件在 DownloadStore。
@@ -38,14 +41,14 @@ class SettingsStore(context: Context) {
     /** 跳过片头秒数（0=关）：新集起播位置在片头内时直接跳到该秒。 */
     var skipIntroSec: Int
         get() = runCatching { prefs.getInt(KEY_SKIP_INTRO, 0) }.getOrDefault(0)
-            .coerceIn(0, 300)
-        set(value) = prefs.edit().putInt(KEY_SKIP_INTRO, value.coerceIn(0, 300)).apply()
+            .coerceIn(0, MAX_SKIP_SEC)
+        set(value) = prefs.edit().putInt(KEY_SKIP_INTRO, value.coerceIn(0, MAX_SKIP_SEC)).apply()
 
     /** 跳过片尾秒数（0=关）：剩余时长进入片尾时自动下一集。 */
     var skipOutroSec: Int
         get() = runCatching { prefs.getInt(KEY_SKIP_OUTRO, 0) }.getOrDefault(0)
-            .coerceIn(0, 300)
-        set(value) = prefs.edit().putInt(KEY_SKIP_OUTRO, value.coerceIn(0, 300)).apply()
+            .coerceIn(0, MAX_SKIP_SEC)
+        set(value) = prefs.edit().putInt(KEY_SKIP_OUTRO, value.coerceIn(0, MAX_SKIP_SEC)).apply()
 
     /**
      * 诊断日志开关：默认关，平时不生成日志；遇到 Bug 时用户打开、

@@ -683,10 +683,51 @@ class XimalayaApi(
                 nickname = d.optString("nickname").ifBlank { "喜马拉雅用户" },
                 avatarUrl = fixUrl(firstNonBlank(d, "avatar", "avatarUrl", "headPic", "coverPath", "largeLogo")),
                 isVip = optBooleanLenient(d, "isVip", false),
-                vipExpireTime = d.optLong("vipExpireTime"),
+                vipExpireTime = parseVipExpireTime(d),
             )
         )
     }
+
+
+        /**
+         * VIP 到期时间宽容解析：数字/数字字符串/日期字符串都收，
+         * 字段名按序试 vipExpireTime 等常见写法，嵌套 vip 对象也看。
+         * 解析不出返回 0，界面走兜底文案不编造。
+         */
+        internal fun parseVipExpireTime(d: JSONObject): Long {
+            val keys = listOf(
+                "vipExpireTime", "vipEndTime", "vipExpiredTime",
+                "vipExpireDate", "expireTime", "endTime",
+            )
+            val sources = listOfNotNull(
+                d, d.optJSONObject("vip"), d.optJSONObject("vipInfo"),
+                d.optJSONObject("member"), d.optJSONObject("memberInfo"),
+            )
+            for (src in sources) {
+                for (key in keys) {
+                    if (!src.has(key) || src.isNull(key)) continue
+                    when (val raw = src.opt(key)) {
+                        is Number -> if (raw.toLong() > 0) return raw.toLong()
+                        is String -> {
+                            val t = raw.trim()
+                            t.toLongOrNull()?.let { if (it > 0) return it }
+                            for (pattern in listOf(
+                                "yyyy-MM-dd HH:mm:ss", "yyyy-MM-dd'T'HH:mm:ss",
+                                "yyyy-MM-dd", "yyyy/MM/dd",
+                            )) {
+                                val parsed = runCatching {
+                                    java.text.SimpleDateFormat(pattern, java.util.Locale.CHINA)
+                                        .parse(t)?.time
+                                }.getOrNull()
+                                if (parsed != null && parsed > 0) return parsed
+                            }
+                        }
+                        else -> Unit
+                    }
+                }
+            }
+            return 0L
+        }
 
     /**
      * 旧签名兼容：已登录给资料，未登录给 null；服务端/网络异常仍抛

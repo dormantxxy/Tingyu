@@ -5,11 +5,15 @@ import com.lin.xmly.api.Track
 import com.lin.xmly.data.DownloadStore
 import com.lin.xmly.api.XimalayaApi
 import com.lin.xmly.data.HistoryStore
+import com.lin.xmly.ui.albumHeaderCollapse
 import com.lin.xmly.ui.vipRemainingText
 import com.lin.xmly.data.AudioEffectPreset
 import com.lin.xmly.player.applySkipIntro
 import com.lin.xmly.player.eqGainMb
 import com.lin.xmly.player.shouldSkipOutro
+import com.lin.xmly.player.bassBoostStrength
+import com.lin.xmly.player.loudnessGainMb
+import com.lin.xmly.player.parseSkipSeconds
 import com.lin.xmly.player.virtualizerStrength
 import org.junit.Assert.assertNull
 import org.json.JSONArray
@@ -174,7 +178,11 @@ class BasicFunctionTest {
         assertTrue(vipRemainingText((now + 23 * day) / 1000, now)!!.startsWith("剩余 23 天 · "))
         assertTrue(vipRemainingText(now + 5 * 3600_000L, now)!!.startsWith("剩余 5 小时 · "))
         assertTrue(vipRemainingText(now + 30 * 60_000L, now)!!.startsWith("剩余不到 1 小时"))
-        assertEquals("VIP 已过期", vipRemainingText(now - day, now))
+        // isVip=true 时到期字段过期是旧残留，不误报已过期，走兜底
+        assertNull(vipRemainingText(now - day, now, isVip = true))
+        assertEquals("VIP 已过期", vipRemainingText(now - day, now, isVip = false))
+        // 不合理小值（可能是天数）不编造
+        assertNull(vipRemainingText(30, now))
         // 平台没给到期时间不编造
         assertNull(vipRemainingText(0, now))
     }
@@ -182,8 +190,17 @@ class BasicFunctionTest {
     @Test
     fun audioEffectPresetsAndSkipIntroOutro() {
         // 助眠压高频、人声提中高频、环绕开虚拟环绕
-        assertTrue(eqGainMb(AudioEffectPreset.SLEEP, 12000) < 0)
-        assertTrue(eqGainMb(AudioEffectPreset.VOCAL, 2000) > 0)
+        // 增益要明显可听（lin 真机反馈没效果后拉满）：助眠高频 -12dB 起、
+        // 人声中频 +9dB 起、环绕深 V 形
+        assertTrue(eqGainMb(AudioEffectPreset.SLEEP, 12000) <= -1200)
+        assertTrue(eqGainMb(AudioEffectPreset.SLEEP, 6000) <= -1200)
+        assertTrue(eqGainMb(AudioEffectPreset.VOCAL, 2000) >= 900)
+        assertTrue(eqGainMb(AudioEffectPreset.VOCAL, 100) <= -600)
+        assertTrue(eqGainMb(AudioEffectPreset.SURROUND, 100) >= 900)
+        assertTrue(eqGainMb(AudioEffectPreset.SURROUND, 2000) <= -600)
+        assertEquals(1000, virtualizerStrength(AudioEffectPreset.SURROUND).toInt())
+        assertTrue(bassBoostStrength(AudioEffectPreset.SURROUND) > 0)
+        assertTrue(loudnessGainMb(AudioEffectPreset.VOCAL) >= 500)
         assertEquals(0, eqGainMb(AudioEffectPreset.OFF, 2000))
         assertTrue(virtualizerStrength(AudioEffectPreset.SURROUND) > 0)
         assertEquals(0, virtualizerStrength(AudioEffectPreset.SLEEP).toInt())
@@ -197,6 +214,21 @@ class BasicFunctionTest {
         assertFalse(shouldSkipOutro(1_700_000, 1_800_000, 30))
         assertFalse(shouldSkipOutro(20_000, 40_000, 30))
         assertFalse(shouldSkipOutro(1_780_000, 1_800_000, 0))
+        // 自定义秒数解析：任意秒数、0=关、超上限截断、非法不保存
+        assertEquals(47, parseSkipSeconds("47"))
+        assertEquals(0, parseSkipSeconds("0"))
+        assertEquals(600, parseSkipSeconds("9999"))
+        assertNull(parseSkipSeconds(""))
+        assertNull(parseSkipSeconds("12a"))
+        assertEquals(47_000L, applySkipIntro(0, 1_800_000, 47))
+    }
+
+    @Test
+    fun albumHeaderCollapseFollowsScroll() {
+        assertEquals(0f, albumHeaderCollapse(0, 0, 3f), 0.001f)
+        assertEquals(0.5f, albumHeaderCollapse(0, 240, 3f), 0.001f)
+        assertEquals(1f, albumHeaderCollapse(0, 9999, 3f), 0.001f)
+        assertEquals(1f, albumHeaderCollapse(2, 0, 3f), 0.001f)
     }
 
     @Test

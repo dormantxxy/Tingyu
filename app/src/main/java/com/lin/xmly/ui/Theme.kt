@@ -171,14 +171,22 @@ fun formatMs(ms: Long): String = if (ms <= 0) "00:00" else formatDuration((ms / 
 /**
  * VIP 剩余时间文案（我的页账号卡）：expireTime 来自 currentUser 的
  * vipExpireTime，单位未注明——小于 1e11 按秒、否则按毫秒归一。
- * 0/负数表示平台没给到期时间，返回 null 让界面走兜底文案，
- * 不编造剩余天数。
+ * isVip 是服务端当前权益的权威标记：isVip=true 时到期字段若已过期
+ * 或不合理（旧 VIP 到期日残留、畅听卡/免费时长权益不走这个字段），
+ * 返回 null 走「畅听全站」兜底，绝不显示自相矛盾的「VIP 已过期」
+ * （2026-12-29 lin 真机报误报）。0/负数/明显不合理同样返回 null。
  */
-fun vipRemainingText(expireTime: Long, nowMs: Long = System.currentTimeMillis()): String? {
+fun vipRemainingText(
+    expireTime: Long,
+    nowMs: Long = System.currentTimeMillis(),
+    isVip: Boolean = true,
+): String? {
     if (expireTime <= 0) return null
     val expireMs = if (expireTime < 100_000_000_000L) expireTime * 1000 else expireTime
+    // 合理性：2015 年前或 20 年后都不是真到期时间（可能是天数/其他字段）
+    if (expireMs < 1_420_070_400_000L || expireMs > nowMs + 20L * 365 * 24 * 3600_000) return null
     val diff = expireMs - nowMs
-    if (diff <= 0) return "VIP 已过期"
+    if (diff <= 0) return if (isVip) null else "VIP 已过期"
     val hour = 3_600_000L
     val day = 24 * hour
     val date = java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.CHINA)

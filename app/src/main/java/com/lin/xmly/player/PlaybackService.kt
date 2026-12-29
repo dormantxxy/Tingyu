@@ -246,7 +246,7 @@ class PlaybackService : MediaSessionService() {
             .build()
         this.exoPlayer = exoPlayer
         // 音效预设挂 audioSession，设置页切换经桥即时生效。
-        audioEffects = AudioEffectController(exoPlayer.audioSessionId).also {
+        audioEffects = AudioEffectController { exoPlayer.audioSessionId }.also {
             it.apply(SettingsStore(this).audioEffect)
         }
         PlayerQueueBridge.applyAudioEffect = {
@@ -257,6 +257,8 @@ class PlaybackService : MediaSessionService() {
         exoPlayer.addListener(object : Player.Listener {
             override fun onIsPlayingChanged(isPlaying: Boolean) {
                 if (isPlaying) {
+                    // 起播强制重挂音效：session 就绪后确保真生效
+                    audioEffects?.apply(SettingsStore(this@PlaybackService).audioEffect, force = true)
                     startProgressSaver()
                     checkSleepDeadline()
                     // 真起播才记历史，快速连点切过的集不记。

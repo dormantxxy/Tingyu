@@ -65,6 +65,7 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.lin.xmly.api.Album
@@ -673,6 +674,14 @@ private fun RankCard(albums: List<Album>, onOpenAlbum: (Album) -> Unit) {
     }
 }
 
+
+/** 专辑页头部收缩比例：曲目列表上滑 160dp 内从 0 到 1，滑过首项直接全收。 */
+internal fun albumHeaderCollapse(firstIndex: Int, firstOffsetPx: Int, density: Float): Float {
+    if (firstIndex > 0) return 1f
+    if (density <= 0f) return 0f
+    return (firstOffsetPx / density / 160f).coerceIn(0f, 1f)
+}
+
 @Composable
 fun AlbumScreen(
     album: Album,
@@ -697,6 +706,18 @@ fun AlbumScreen(
     // 未传则不显示重试按钮（不放点了没反应的假入口）。
     onRetryTracks: (() -> Unit)? = null,
 ) {
+    // 上滑曲目列表时头部收缩（封面变小、简介/标签收起），给列表让高度
+    val trackListState = rememberLazyListState()
+    val density = LocalDensity.current.density
+    val collapse by remember {
+        derivedStateOf {
+            albumHeaderCollapse(
+                trackListState.firstVisibleItemIndex,
+                trackListState.firstVisibleItemScrollOffset,
+                density,
+            )
+        }
+    }
     Column(
         modifier = Modifier.fillMaxSize().statusBarsPadding()
             .padding(horizontal = XmlySpace.Page)
@@ -711,43 +732,49 @@ fun AlbumScreen(
                 modifier = Modifier.size(20.dp),
             )
         }
-        Spacer(Modifier.height(18.dp))
+        Spacer(Modifier.height((18 - 10 * collapse).dp))
         Row(verticalAlignment = Alignment.CenterVertically) {
             CoverImage(
                 album.coverUrl,
-                Modifier.size(112.dp).shadow(16.dp, RoundedCornerShape(XmlyRadius.CoverMedium),
+                Modifier.size((112 - 60 * collapse).dp).shadow(16.dp, RoundedCornerShape(XmlyRadius.CoverMedium),
                     clip = false,
                     ambientColor = XmlyColors.Accent.copy(alpha = 0.22f),
                     spotColor = XmlyColors.Accent.copy(alpha = 0.28f)),
                 corner = XmlyRadius.CoverMedium,
             )
-            Spacer(Modifier.width(18.dp))
+            Spacer(Modifier.width((18 - 6 * collapse).dp))
             Column(Modifier.weight(1f)) {
                 Text(album.title, style = XmlyType.Title,
-                    color = XmlyColors.TextPrimary, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    color = XmlyColors.TextPrimary, maxLines = if (collapse > 0.6f) 1 else 2, overflow = TextOverflow.Ellipsis)
                 album.anchorName?.let {
                     Spacer(Modifier.height(5.dp))
                     Text(it, style = XmlyType.BodyRegular, color = XmlyColors.TextSecondary,
                         maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
-                Spacer(Modifier.height(10.dp))
+                if (collapse < 1f) {
+                Spacer(Modifier.height((10 * (1 - collapse)).dp))
                 Row(
-                    Modifier.horizontalScroll(rememberScrollState()),
+                    Modifier.height((30 * (1 - collapse)).dp)
+                        .graphicsLayer { alpha = 1 - collapse }
+                        .horizontalScroll(rememberScrollState()),
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     if (album.playCount > 0) MetaChip("${formatCount(album.playCount)} 播放")
                     if (album.trackCount > 0) MetaChip("${album.trackCount} 集")
                     if (album.isPaid) MetaChip("付费", accent = true)
                 }
+                }
             }
         }
-        album.intro?.takeIf { it.isNotBlank() }?.let {
-            Spacer(Modifier.height(16.dp))
+        if (collapse < 1f) album.intro?.takeIf { it.isNotBlank() }?.let {
+            Spacer(Modifier.height((16 * (1 - collapse)).dp))
             Text(it, style = XmlyType.BodyRegular.copy(fontSize = 14.sp),
                 color = XmlyColors.TextSecondary,
-                maxLines = 3, overflow = TextOverflow.Ellipsis, lineHeight = 21.sp)
+                maxLines = 3, overflow = TextOverflow.Ellipsis, lineHeight = 21.sp,
+                modifier = Modifier.height((63 * (1 - collapse)).dp)
+                    .graphicsLayer { alpha = 1 - collapse })
         }
-        Spacer(Modifier.height(18.dp))
+        Spacer(Modifier.height((18 - 8 * collapse).dp))
         Row(verticalAlignment = Alignment.CenterVertically) {
             // 播放全部：橙色渐变 + 彩色柔影
             Row(
@@ -833,6 +860,7 @@ fun AlbumScreen(
         } else {
         // 曲目收进一张白卡，发丝分隔线，正在播放行橙底 + 均衡器
         LazyColumn(
+            state = trackListState,
             modifier = Modifier.fillMaxSize()
                 .shadow(6.dp, RoundedCornerShape(XmlyRadius.Card), clip = false,
                     ambientColor = XmlyColors.Shadow.copy(alpha = 0.05f),
@@ -2017,7 +2045,7 @@ private fun VipAccountCard(
                         Text(
                             when {
                                 profile?.isVip == true ->
-                                    vipRemainingText(profile.vipExpireTime) ?: "畅听全站"
+                                    vipRemainingText(profile.vipExpireTime, isVip = profile.isVip) ?: "畅听全站"
                                 profile != null -> "uid ${profile.uid}"
                                 uid != null -> "uid $uid · 同步中"
                                 else -> "正在同步账号…"
