@@ -74,6 +74,7 @@ import com.lin.xmly.data.ProgressWritebackManager
 import com.lin.xmly.data.QueueKind
 import com.lin.xmly.data.QueueStore
 import com.lin.xmly.data.SearchHistoryStore
+import com.lin.xmly.data.AlbumSkip
 import com.lin.xmly.data.SettingsStore
 import com.lin.xmly.feedback.DiagnosticsLog
 import com.lin.xmly.feedback.FeedbackClient
@@ -573,8 +574,12 @@ internal fun AppRoot(
             settingsStore?.audioEffect ?: com.lin.xmly.data.AudioEffectPreset.OFF
         )
     }
-    var skipIntroSec by remember { mutableIntStateOf(settingsStore?.skipIntroSec ?: 0) }
-    var skipOutroSec by remember { mutableIntStateOf(settingsStore?.skipOutroSec ?: 0) }
+    // 跳过片头/片尾每本专辑独立（播放页设置）：按当前集 albumId 读，
+    // 切到别的书自动换成那本书的值；保存只写当前专辑。
+    val currentAlbumId = player.currentTrack?.albumId ?: 0L
+    var albumSkip by remember(currentAlbumId) {
+        mutableStateOf(settingsStore?.albumSkip(currentAlbumId) ?: AlbumSkip())
+    }
     // 诊断日志开关（默认关）：设置页与反馈页共用同一状态，切换即持久化
     // 并同步 DiagnosticsLog（开=清旧开始记录，关=停记并删日志）。
     var diagnosticsLogEnabled by remember {
@@ -617,34 +622,6 @@ internal fun AppRoot(
     // 进设置页时刷新一次状态（后台服务可能刚同步成功/失败）。
     androidx.compose.runtime.LaunchedEffect(route) {
         if (route == Route.Settings) refreshCloudWritebackStatus()
-    }
-    /**
-     * 看视频领时长：去官方 App 真看广告任务领取，本 App 不代领、
-     * 不伪造广告完成。优先官方主 App，其次极速版，都没有开网页。
-     */
-    fun openRewardDuration() {
-        val pm = appContext.packageManager
-        for (pkg in listOf("com.ximalaya.ting.android", "com.ximalaya.ting.lite")) {
-            val intent = pm.getLaunchIntentForPackage(pkg)
-            if (intent != null) {
-                runCatching { appContext.startActivity(intent) }
-                    .onSuccess {
-                        showGlobalError("已打开官方喜马拉雅，在首页完成看视频领时长后回听屿刷新")
-                        return
-                    }
-            }
-        }
-        val web = android.content.Intent(
-            android.content.Intent.ACTION_VIEW,
-            android.net.Uri.parse("https://www.ximalaya.com/"),
-        )
-        runCatching { appContext.startActivity(web) }
-            .onSuccess {
-                showGlobalError("未找到官方 App，已打开喜马拉雅网页")
-            }
-            .onFailure {
-                showGlobalError("打不开官方喜马拉雅，请先安装官方 App 再领时长")
-            }
     }
     var comments by remember { mutableStateOf<List<com.lin.xmly.api.CommentItem>>(emptyList()) }
     var commentsTotal by remember { mutableIntStateOf(0) }
@@ -2077,6 +2054,24 @@ internal fun AppRoot(
                             )
                         }
                     },
+                    skipIntroSec = albumSkip.introSec,
+                    onSkipIntroSec = player.currentTrack
+                        ?.takeIf { it.albumId > 0 }
+                        ?.let { track ->
+                            { sec: Int ->
+                                albumSkip = albumSkip.copy(introSec = sec)
+                                settingsStore?.setAlbumSkipIntro(track.albumId, sec)
+                            }
+                        },
+                    skipOutroSec = albumSkip.outroSec,
+                    onSkipOutroSec = player.currentTrack
+                        ?.takeIf { it.albumId > 0 }
+                        ?.let { track ->
+                            { sec: Int ->
+                                albumSkip = albumSkip.copy(outroSec = sec)
+                                settingsStore?.setAlbumSkipOutro(track.albumId, sec)
+                            }
+                        },
                 )
                 Route.Settings -> SettingsScreen(
                     themeMode = themeMode,
@@ -2089,10 +2084,6 @@ internal fun AppRoot(
                         settingsStore?.audioEffect = it
                         com.lin.xmly.player.PlayerQueueBridge.applyAudioEffect?.invoke()
                     },
-                    skipIntroSec = skipIntroSec,
-                    onSkipIntroSec = { skipIntroSec = it; settingsStore?.skipIntroSec = it },
-                    skipOutroSec = skipOutroSec,
-                    onSkipOutroSec = { skipOutroSec = it; settingsStore?.skipOutroSec = it },
                     downloadsCount = downloadStore?.activeCount() ?: 0,
                     downloadsTotalBytes = downloadStore?.totalBytes() ?: 0,
                     onClearDownloads = downloadStore?.let { store -> { store.clearAll() } },
@@ -2113,7 +2104,6 @@ internal fun AppRoot(
                     cloudWritebackEnabled = cloudWritebackEnabled,
                     onCloudWritebackEnabled = ::setCloudWritebackEnabled,
                     cloudWritebackStatus = cloudWritebackStatus,
-                    onOpenRewardDuration = ::openRewardDuration,
                     bottomInset = bottomOverlayHeight,
                     onBack = { navigate(Route.Mine, RouteMotion.Pop) },
                 )

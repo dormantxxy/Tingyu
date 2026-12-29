@@ -4,59 +4,80 @@ import android.media.audiofx.BassBoost
 import android.media.audiofx.Equalizer
 import android.media.audiofx.LoudnessEnhancer
 import android.media.audiofx.Virtualizer
+import android.os.Handler
+import android.os.Looper
 import com.lin.xmly.data.AudioEffectPreset
 import com.lin.xmly.data.MAX_SKIP_SEC
+import kotlin.math.ln
+import kotlin.math.roundToInt
 
 /**
  * 音效预设（助眠/清澈人声/环绕）：系统 AudioEffect 挂在 ExoPlayer
- * 的 audioSession 上，均衡器按频段中心频率套增益曲线，环绕用
- * Virtualizer + BassBoost，人声再叠 LoudnessEnhancer 提响度。
- * 2026-12-29 lin 真机反馈「没有什么效果」：根源是清单缺
- * MODIFY_AUDIO_SETTINGS，均衡器创建直接抛异常被 runCatching 吞掉，
- * 且 applied 先记成功导致同预设再点也不重试。现已补权限、增益拉到
- * 明显可听（接近均衡器 ±15dB 上限）、创建失败不记 applied、
- * 起播时强制重挂。设备不支持某个效果时单独跳过，不影响播放。
+ * 的 audioSession 上。2026-12-29 细化：上一版为证明「有效果」把
+ * 增益拉到接近 ±15dB 上限、频段之间阶梯跳变，听感粗糙（助眠闷死、
+ * 人声刺、环绕轰头）。现改成锚点曲线按对数频率平滑插值，增益收回
+ * 适度范围但仍明显可听；切换预设时 320ms 平滑过渡，不突变、不咔哒。
+ * 设备不支持某个效果时单独跳过，不影响播放；均衡器创建失败不记
+ * applied，下次切换/起播重试，不假装生效（清单需
+ * MODIFY_AUDIO_SETTINGS，缺了创建直接抛异常）。
  */
-internal fun eqGainMb(preset: AudioEffectPreset, centerFreqHz: Int): Int = when (preset) {
-    AudioEffectPreset.OFF -> 0
-    // 助眠：高频大幅压下去（-12~-15dB），中频也收，整体闷柔像隔了层被子
-    AudioEffectPreset.SLEEP -> when {
-        centerFreqHz < 100 -> -600
-        centerFreqHz < 400 -> -300
-        centerFreqHz < 1000 -> -500
-        centerFreqHz < 4000 -> -900
-        centerFreqHz < 8000 -> -1300
-        else -> -1500
-    }
-    // 清澈人声：1k-8k 大幅提（+9~+12dB），低频压掉浑浊
-    AudioEffectPreset.VOCAL -> when {
-        centerFreqHz < 100 -> -900
-        centerFreqHz < 400 -> -600
-        centerFreqHz < 1000 -> 500
-        centerFreqHz < 4000 -> 1200
-        centerFreqHz < 8000 -> 1000
-        else -> 600
-    }
-    // 环绕：深 V 形（低高拉满、中频挖空）+ Virtualizer 拉开声场
-    AudioEffectPreset.SURROUND -> when {
-        centerFreqHz < 250 -> 1200
-        centerFreqHz < 1000 -> -400
-        centerFreqHz < 4000 -> -700
-        centerFreqHz < 8000 -> 800
-        else -> 1200
-    }
+
+// 锚点：中心频率 Hz -> 增益 mB。相邻锚点间按 log2(频率) 线性插值，
+// 任意频段数（5 段/10 段）的设备拿到的都是一条连续曲线。
+private val EQ_ANCHORS: Map<AudioEffectPreset, List<Pair<Int, Int>>> = mapOf(
+    // 助眠：低频基本不动保人声厚度，1k 起高频渐进收柔，
+    // 8k -8dB 去刺耳、16k -11dB 沉下去，但不闷死听不清词。
+    AudioEffectPreset.SLEEP to listOf(
+        60 to -100, 250 to 0, 500 to -100, 1000 to -200,
+        2000 to -350, 4000 to -550, 8000 to -800,
+        12000 to -1000, 16000 to -1100,
+    ),
+    // 清澈人声：收低频浑浊（60Hz -6dB），500Hz 起渐进抬，
+    // 3.5k 临场感峰值 +4dB，齿音区回落防刺，极高频只轻抬。
+    AudioEffectPreset.VOCAL to listOf(
+        60 to -600, 125 to -400, 250 to -200, 500 to -50,
+        1000 to 150, 2000 to 300, 3500 to 400, 6000 to 300,
+        10000 to 150, 16000 to 50,
+    ),
+    // 环绕：浅微笑曲线，低高轻抬、中频只微凹不挖空，
+    // 人声不退远；声场主要靠 Virtualizer 适度拉开。
+    AudioEffectPreset.SURROUND to listOf(
+        60 to 350, 125 to 250, 250 to 100, 500 to -50,
+        1000 to -100, 2000 to -100, 4000 to 50, 8000 to 250,
+        12000 to 350, 16000 to 300,
+    ),
+)
+
+internal fun eqGainMb(preset: AudioEffectPreset, centerFreqHz: Int): Int {
+    val anchors = EQ_ANCHORS[preset] ?: return 0
+    if (centerFreqHz <= anchors.first().first) return anchors.first().second
+    if (centerFreqHz >= anchors.last().first) return anchors.last().second
+    val idx = anchors.indexOfFirst { it.first >= centerFreqHz }
+    val (f1, g1) = anchors[idx - 1]
+    val (f2, g2) = anchors[idx]
+    // 对数频率轴插值：倍频程内均匀过渡，不出现阶梯
+    val t = ln(centerFreqHz.toDouble() / f1) / ln(f2.toDouble() / f1)
+    return (g1 + (g2 - g1) * t).roundToInt()
 }
 
+// 强度都收回适度值：拉满的虚拟环绕/低音在耳机上发虚轰头。
 internal fun virtualizerStrength(preset: AudioEffectPreset): Short =
-    if (preset == AudioEffectPreset.SURROUND) 1000 else 0
+    if (preset == AudioEffectPreset.SURROUND) 650 else 0
 
 internal fun bassBoostStrength(preset: AudioEffectPreset): Short =
-    if (preset == AudioEffectPreset.SURROUND) 800 else 0
+    if (preset == AudioEffectPreset.SURROUND) 350 else 0
 
 internal fun loudnessGainMb(preset: AudioEffectPreset): Int = when (preset) {
-    AudioEffectPreset.VOCAL -> 600
-    AudioEffectPreset.SURROUND -> 400
+    AudioEffectPreset.VOCAL -> 250
+    AudioEffectPreset.SURROUND -> 150
     else -> 0
+}
+
+/** 过渡插值：fraction 0..1，smoothstep 缓入缓出，切换不突变。 */
+internal fun rampValue(start: Int, target: Int, fraction: Float): Int {
+    val t = fraction.coerceIn(0f, 1f)
+    val eased = t * t * (3f - 2f * t)
+    return (start + (target - start) * eased).roundToInt()
 }
 
 class AudioEffectController(private val audioSessionId: () -> Int) {
@@ -67,60 +88,86 @@ class AudioEffectController(private val audioSessionId: () -> Int) {
     private var applied: AudioEffectPreset? = null
     private var appliedSession: Int = 0
 
-    /** force=true 时同预设也重挂（起播/session 变化后确保真生效）。 */
+    // 当前实际值（过渡起点），与目标之间平滑爬升
+    private var currentBandMb: IntArray = IntArray(0)
+    private var currentVirtualizer = 0
+    private var currentBass = 0
+    private var currentLoudness = 0
+
+    private val handler = Handler(Looper.getMainLooper())
+    private var rampGeneration = 0
+
+    /** force=true 时同预设也确保挂载（起播/session 变化后确保真生效）。 */
     fun apply(preset: AudioEffectPreset, force: Boolean = false) {
         val session = audioSessionId()
-        if (!force && preset == applied && session == appliedSession) return
-        if (session != appliedSession) releaseEffects()
+        val sessionChanged = session != appliedSession
+        if (sessionChanged) releaseEffects()
+        if (!force && preset == applied && !sessionChanged) return
+        // 同预设同 session 的 force 只确保开关状态，不重跑过渡
+        if (force && preset == applied && !sessionChanged && equalizer != null) {
+            runCatching { equalizer?.enabled = preset != AudioEffectPreset.OFF }
+            return
+        }
+        // 首次挂载/session 刚换：直接到位；播放中切换才平滑过渡
+        val snap = applied == null || sessionChanged
         var ok = true
+        var targetBands = IntArray(0)
         runCatching {
-            if (preset == AudioEffectPreset.OFF) {
+            if (preset == AudioEffectPreset.OFF && currentBandMb.all { it == 0 }) {
                 equalizer?.enabled = false
-                virtualizer?.enabled = false
-                bassBoost?.enabled = false
-                loudness?.enabled = false
                 return@runCatching
             }
             val eq = equalizer ?: Equalizer(0, session).also { equalizer = it }
             val range = eq.bandLevelRange
-            for (band in 0 until eq.numberOfBands) {
+            targetBands = IntArray(eq.numberOfBands.toInt()) { band ->
                 val freqHz = eq.getCenterFreq(band.toShort()) / 1000
-                val gain = eqGainMb(preset, freqHz)
+                eqGainMb(preset, freqHz)
                     .coerceIn(range[0].toInt(), range[1].toInt())
-                eq.setBandLevel(band.toShort(), gain.toShort())
             }
-            eq.enabled = true
         }.onFailure { ok = false }
-        runCatching {
-            val strength = virtualizerStrength(preset)
-            if (strength > 0) {
-                val v = virtualizer ?: Virtualizer(0, session).also { virtualizer = it }
-                if (v.strengthSupported) v.setStrength(strength)
-                v.enabled = true
-            } else {
-                virtualizer?.enabled = false
+        val targetVirtualizer = virtualizerStrength(preset).toInt()
+        val targetBass = bassBoostStrength(preset).toInt()
+        val targetLoudness = loudnessGainMb(preset)
+        // 目标或当前非零才需要对应效果器（关掉时也要留着爬回 0）
+        if (targetVirtualizer > 0 || currentVirtualizer > 0) {
+            runCatching {
+                if (virtualizer == null) virtualizer = Virtualizer(0, session)
             }
         }
-        runCatching {
-            val strength = bassBoostStrength(preset)
-            if (strength > 0) {
-                val b = bassBoost ?: BassBoost(0, session).also { bassBoost = it }
-                if (b.strengthSupported) b.setStrength(strength)
-                b.enabled = true
-            } else {
-                bassBoost?.enabled = false
+        if (targetBass > 0 || currentBass > 0) {
+            runCatching {
+                if (bassBoost == null) bassBoost = BassBoost(0, session)
             }
         }
-        runCatching {
-            val gain = loudnessGainMb(preset)
-            if (gain > 0) {
-                val l = loudness ?: LoudnessEnhancer(session).also { loudness = it }
-                l.setTargetGain(gain)
-                l.enabled = true
-            } else {
-                loudness?.enabled = false
+        if (targetLoudness > 0 || currentLoudness > 0) {
+            runCatching {
+                if (loudness == null) loudness = LoudnessEnhancer(session)
             }
         }
+        val startBands = IntArray(targetBands.size) { i ->
+            currentBandMb.getOrElse(i) { 0 }
+        }
+        val startVirtualizer = currentVirtualizer
+        val startBass = currentBass
+        val startLoudness = currentLoudness
+        val generation = ++rampGeneration
+        val steps = if (snap) 1 else RAMP_STEPS
+        fun step(index: Int) {
+            if (generation != rampGeneration) return
+            val fraction = index.toFloat() / steps
+            val bands = IntArray(targetBands.size) { i ->
+                rampValue(startBands[i], targetBands[i], fraction)
+            }
+            currentBandMb = bands
+            currentVirtualizer = rampValue(startVirtualizer, targetVirtualizer, fraction)
+            currentBass = rampValue(startBass, targetBass, fraction)
+            currentLoudness = rampValue(startLoudness, targetLoudness, fraction)
+            pushToEffects(preset, bands)
+            if (index < steps) {
+                handler.postDelayed({ step(index + 1) }, RAMP_STEP_MS)
+            }
+        }
+        step(if (snap) steps else 1)
         // 创建失败不记 applied，下次切换/起播还会重试，不假装生效
         if (ok) {
             applied = preset
@@ -128,18 +175,68 @@ class AudioEffectController(private val audioSessionId: () -> Int) {
         }
     }
 
+    private fun pushToEffects(preset: AudioEffectPreset, bands: IntArray) {
+        runCatching {
+            val eq = equalizer ?: return@runCatching
+            if (bands.isEmpty()) {
+                eq.enabled = false
+                return@runCatching
+            }
+            bands.forEachIndexed { band, gain ->
+                eq.setBandLevel(band.toShort(), gain.toShort())
+            }
+            // 爬回全 0 且目标原声时才关，其余时间保持开启
+            eq.enabled = preset != AudioEffectPreset.OFF || bands.any { it != 0 }
+        }
+        runCatching {
+            val v = virtualizer ?: return@runCatching
+            if (currentVirtualizer > 0) {
+                if (v.strengthSupported) v.setStrength(currentVirtualizer.toShort())
+                v.enabled = true
+            } else {
+                v.enabled = false
+            }
+        }
+        runCatching {
+            val b = bassBoost ?: return@runCatching
+            if (currentBass > 0) {
+                if (b.strengthSupported) b.setStrength(currentBass.toShort())
+                b.enabled = true
+            } else {
+                b.enabled = false
+            }
+        }
+        runCatching {
+            val l = loudness ?: return@runCatching
+            if (currentLoudness > 0) {
+                l.setTargetGain(currentLoudness)
+                l.enabled = true
+            } else {
+                l.enabled = false
+            }
+        }
+    }
+
     private fun releaseEffects() {
+        rampGeneration++
         runCatching { equalizer?.release() }
         runCatching { virtualizer?.release() }
         runCatching { bassBoost?.release() }
         runCatching { loudness?.release() }
         equalizer = null; virtualizer = null; bassBoost = null; loudness = null
         applied = null
+        currentBandMb = IntArray(0)
+        currentVirtualizer = 0; currentBass = 0; currentLoudness = 0
     }
 
     fun release() {
         releaseEffects()
         appliedSession = 0
+    }
+
+    private companion object {
+        const val RAMP_STEPS = 8
+        const val RAMP_STEP_MS = 40L
     }
 }
 

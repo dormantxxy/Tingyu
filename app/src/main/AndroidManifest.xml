@@ -15,11 +15,6 @@
     <!-- 在线更新：下载新版 APK 后拉系统安装器 -->
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
 
-    <!-- 看视频领时长跳转官方 App：声明包名可见性才能查启动 Intent -->
-    <queries>
-        <package android:name="com.ximalaya.ting.android" />
-        <package android:name="com.ximalaya.ting.lite" />
-    </queries>
 
     <application
         android:label="@string/app_name"

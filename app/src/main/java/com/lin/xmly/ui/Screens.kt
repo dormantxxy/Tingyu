@@ -986,8 +986,17 @@ fun PlayerScreen(
     onToggleCacheCurrent: (() -> Unit)? = null,
     onOpenAlbum: (() -> Unit)? = null,
     onAddCurrentToPlaylist: (() -> Unit)? = null,
+    // 跳过片头/片尾每本专辑独立：值是当前专辑的，保存只写当前专辑
+    skipIntroSec: Int = 0,
+    onSkipIntroSec: ((Int) -> Unit)? = null,
+    skipOutroSec: Int = 0,
+    onSkipOutroSec: ((Int) -> Unit)? = null,
+    skipInitiallyExpanded: Boolean = false,
 ) {
     val track = player.currentTrack
+    // 展开/编辑态按专辑记：切到别的书自动收起，不把上一本的编辑态带过去
+    var skipExpanded by remember(track?.albumId) { mutableStateOf(skipInitiallyExpanded) }
+    var editingSkip by remember(track?.albumId) { mutableStateOf<String?>(null) }
     Box(Modifier.fillMaxSize()) {
         // 封面真模糊背景：放大 + 强模糊 + 饱和保留，上面压一层向底色过渡的渐变
         CoverImage(
@@ -1007,6 +1016,7 @@ fun PlayerScreen(
         )
         Column(
             modifier = Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding()
+                .imePadding()
                 .verticalScroll(rememberScrollState())
                 .padding(horizontal = 28.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
@@ -1037,13 +1047,13 @@ fun PlayerScreen(
                 Spacer(Modifier.weight(1f))
                 Spacer(Modifier.width(40.dp))
             }
-            Spacer(Modifier.height(34.dp))
+            Spacer(Modifier.height(20.dp))
             val coverScale by animateFloatAsState(
                 targetValue = if (player.playWhenReady) 1f else 0.94f,
                 animationSpec = XmlyMotion.playerExpand(), label = "playerCoverScale",
             )
             Box(
-                Modifier.size(272.dp).graphicsLayer {
+                Modifier.size(252.dp).graphicsLayer {
                     scaleX = coverScale; scaleY = coverScale
                 },
             ) {
@@ -1058,7 +1068,7 @@ fun PlayerScreen(
                     corner = XmlyRadius.CoverLarge,
                 )
             }
-            Spacer(Modifier.height(34.dp))
+            Spacer(Modifier.height(22.dp))
             Text(track?.title ?: "未在播放", style = XmlyType.Title,
                 color = XmlyColors.TextPrimary, maxLines = 2, overflow = TextOverflow.Ellipsis,
                 textAlign = TextAlign.Center)
@@ -1091,7 +1101,7 @@ fun PlayerScreen(
             // 声波形进度单独成组合：positionMs 每秒变化只重组进度区，
             // 不拖全屏 80dp 模糊封面背景和整页每秒重画（性能审计）。
             PlayerProgressSection(player)
-            Spacer(Modifier.height(26.dp))
+            Spacer(Modifier.height(20.dp))
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(38.dp),
@@ -1130,8 +1140,8 @@ fun PlayerScreen(
                     contentAlignment = Alignment.Center,
                 ) { SkipGlyph(next = true, color = XmlyColors.TextPrimary, size = 32.dp) }
             }
-            Spacer(Modifier.height(20.dp))
-            // 底部功能区：一块玻璃面板两行等分格，不再两排药丸横滑挤堆。
+            Spacer(Modifier.height(16.dp))
+            // 底部功能区：一块玻璃面板等分格，不再两排药丸横滑挤堆。
             // 上行播放设置（值+名），下行内容动作（图标+名）；格子等宽对齐，
             // 窄屏也不溢出、不裁切。面板 24 − 内边距 6 = 格子 18，同心圆角；
             // 面板总高与旧两排药丸相当，整页高度不涨。
@@ -1193,6 +1203,85 @@ fun PlayerScreen(
                             },
                             active = currentCached || currentDownloadProgress != null,
                         ) { onToggleCacheCurrent() }
+                    }
+                }
+                // 跳过片头片尾（每本专辑独立，2026-12-29 lin 要求放播放页）：
+                // 面板第三行常驻显示这本书当前值，点开填秒数，只对这本书生效。
+                // 封面/间距已收紧腾出这一行，首屏不用划就能看到入口。
+                if (onSkipIntroSec != null || onSkipOutroSec != null) {
+                    Box(
+                        Modifier.fillMaxWidth()
+                            .padding(horizontal = 12.dp)
+                            .height(0.8.dp)
+                            .background(XmlyColors.Divider)
+                    )
+                    Row(
+                        Modifier.fillMaxWidth()
+                            .clip(RoundedCornerShape(18.dp))
+                            .pressClickable(scale = 0.99f) {
+                                skipExpanded = !skipExpanded
+                                if (!skipExpanded) editingSkip = null
+                            }
+                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text("跳过片头片尾", style = XmlyType.BodyRegular,
+                                fontWeight = FontWeight.Medium,
+                                color = XmlyColors.TextPrimary)
+                            Spacer(Modifier.height(2.dp))
+                            Text(
+                                "这本书：片头" +
+                                    (if (skipIntroSec > 0) "${skipIntroSec}秒" else "关") +
+                                    " · 片尾" +
+                                    (if (skipOutroSec > 0) "${skipOutroSec}秒" else "关"),
+                                style = XmlyType.Meta, color = XmlyColors.TextSecondary,
+                                maxLines = 1, overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        Spacer(Modifier.width(12.dp))
+                        Box(
+                            Modifier.clip(CircleShape).background(XmlyColors.ChipBg)
+                                .padding(horizontal = 12.dp, vertical = 6.dp)
+                        ) {
+                            Text(if (skipExpanded) "收起" else "设置",
+                                style = XmlyType.Caption, fontWeight = FontWeight.SemiBold,
+                                color = XmlyColors.TextSecondary)
+                        }
+                    }
+                    if (skipExpanded) {
+                        Box(
+                            Modifier.fillMaxWidth()
+                                .padding(horizontal = 12.dp)
+                                .height(0.8.dp)
+                                .background(XmlyColors.Divider)
+                        )
+                        SkipSecondsRow(
+                            title = "跳过片头",
+                            subtitle = "新集起播自动跳过开头，秒数自己填",
+                            seconds = skipIntroSec,
+                            editing = editingSkip == "intro",
+                            onToggleEdit = {
+                                editingSkip = if (editingSkip == "intro") null else "intro"
+                            },
+                            onSave = { onSkipIntroSec?.invoke(it); editingSkip = null },
+                        )
+                        Box(
+                            Modifier.fillMaxWidth()
+                                .padding(horizontal = 12.dp)
+                                .height(0.8.dp)
+                                .background(XmlyColors.Divider)
+                        )
+                        SkipSecondsRow(
+                            title = "跳过片尾",
+                            subtitle = "剩余进入片尾自动下一集，秒数自己填",
+                            seconds = skipOutroSec,
+                            editing = editingSkip == "outro",
+                            onToggleEdit = {
+                                editingSkip = if (editingSkip == "outro") null else "outro"
+                            },
+                            onSave = { onSkipOutroSec?.invoke(it); editingSkip = null },
+                        )
                     }
                 }
             }

@@ -820,7 +820,7 @@ class PlayerController(context: Context, connectService: Boolean = true) {
             // 继续收听卡片的精确位置不覆盖。
             if (explicitStart == null) applySkipIntro(
                 resume, track.durationSec * 1000L,
-                SettingsStore(appContext).skipIntroSec,
+                SettingsStore(appContext).albumSkip(track.albumId).introSec,
             ) else resume
         }
         positionMs = capturedResume

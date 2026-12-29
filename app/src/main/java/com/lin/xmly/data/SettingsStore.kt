@@ -14,6 +14,9 @@ enum class AudioEffectPreset { OFF, SLEEP, VOCAL, SURROUND }
 /** 跳过片头/片尾自定义秒数上限（10 分钟），0=关。 */
 const val MAX_SKIP_SEC = 600
 
+/** 单本专辑的跳过片头/片尾秒数（每本书独立，0=关）。 */
+data class AlbumSkip(val introSec: Int = 0, val outroSec: Int = 0)
+
 /**
  * 基础设置本机持久化（音质、诊断日志开关、Bug 反馈草稿与匿名安装 ID）。
  * 外观模式在 ThemeStore，离线缓存文件在 DownloadStore。
@@ -38,17 +41,38 @@ class SettingsStore(context: Context) {
         }.getOrDefault(AudioEffectPreset.OFF)
         set(value) = prefs.edit().putString(KEY_AUDIO_EFFECT, value.name).apply()
 
-    /** 跳过片头秒数（0=关）：新集起播位置在片头内时直接跳到该秒。 */
-    var skipIntroSec: Int
-        get() = runCatching { prefs.getInt(KEY_SKIP_INTRO, 0) }.getOrDefault(0)
-            .coerceIn(0, MAX_SKIP_SEC)
-        set(value) = prefs.edit().putInt(KEY_SKIP_INTRO, value.coerceIn(0, MAX_SKIP_SEC)).apply()
+    /**
+     * 每本专辑独立的跳过片头/片尾（2026-12-29 lin 要求：每本书片头
+     * 片尾不一样，设置放播放页、按专辑存）。没设过的专辑默认关，
+     * 不继承旧全局值——全局值套到每本书正是要改掉的问题。
+     * albumId<=0（无专辑信息）一律关，不写不读。
+     */
+    fun albumSkip(albumId: Long): AlbumSkip {
+        if (albumId <= 0) return AlbumSkip()
+        return AlbumSkip(
+            introSec = runCatching { prefs.getInt(skipIntroKey(albumId), 0) }
+                .getOrDefault(0).coerceIn(0, MAX_SKIP_SEC),
+            outroSec = runCatching { prefs.getInt(skipOutroKey(albumId), 0) }
+                .getOrDefault(0).coerceIn(0, MAX_SKIP_SEC),
+        )
+    }
 
-    /** 跳过片尾秒数（0=关）：剩余时长进入片尾时自动下一集。 */
-    var skipOutroSec: Int
-        get() = runCatching { prefs.getInt(KEY_SKIP_OUTRO, 0) }.getOrDefault(0)
-            .coerceIn(0, MAX_SKIP_SEC)
-        set(value) = prefs.edit().putInt(KEY_SKIP_OUTRO, value.coerceIn(0, MAX_SKIP_SEC)).apply()
+    fun setAlbumSkipIntro(albumId: Long, seconds: Int) {
+        if (albumId <= 0) return
+        prefs.edit()
+            .putInt(skipIntroKey(albumId), seconds.coerceIn(0, MAX_SKIP_SEC))
+            .apply()
+    }
+
+    fun setAlbumSkipOutro(albumId: Long, seconds: Int) {
+        if (albumId <= 0) return
+        prefs.edit()
+            .putInt(skipOutroKey(albumId), seconds.coerceIn(0, MAX_SKIP_SEC))
+            .apply()
+    }
+
+    private fun skipIntroKey(albumId: Long) = "skip_intro_album_$albumId"
+    private fun skipOutroKey(albumId: Long) = "skip_outro_album_$albumId"
 
     /**
      * 诊断日志开关：默认关，平时不生成日志；遇到 Bug 时用户打开、
@@ -122,8 +146,6 @@ class SettingsStore(context: Context) {
     private companion object {
         const val KEY_QUALITY = "audio_quality"
         const val KEY_AUDIO_EFFECT = "audio_effect_preset"
-        const val KEY_SKIP_INTRO = "skip_intro_sec"
-        const val KEY_SKIP_OUTRO = "skip_outro_sec"
         const val KEY_DIAGNOSTICS_LOG = "diagnostics_log_enabled"
         const val KEY_CLOUD_WRITEBACK = "cloud_progress_writeback_enabled"
         const val KEY_SYNC_DEVICE_ID = "progress_sync_device_id"

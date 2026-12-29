@@ -114,7 +114,10 @@ class PlaybackService : MediaSessionService() {
         val player = exoPlayer ?: return
         val trackId = player.currentMediaItem?.mediaId?.toLongOrNull() ?: return
         if (outroSkippedTrackId == trackId) return
-        val skipSec = SettingsStore(this).skipOutroSec
+        // 每本专辑独立片尾：按当前集 albumId 取（extras 起播时写入）
+        val albumId = player.currentMediaItem?.mediaMetadata?.extras
+            ?.getLong("albumId", 0L) ?: 0L
+        val skipSec = SettingsStore(this).albumSkip(albumId).outroSec
         if (shouldSkipOutro(
                 player.currentPosition.coerceAtLeast(0),
                 if (player.duration > 0) player.duration else 0,
@@ -506,7 +509,8 @@ class PlaybackService : MediaSessionService() {
         pendingHistoryRecord = Triple(track, albumTitle, cover)
         // 跳过片头：后台切集起播位置在片头内直接跳过
         val startMs = applySkipIntro(
-            resumeMs, track.durationSec * 1000L, SettingsStore(this).skipIntroSec,
+            resumeMs, track.durationSec * 1000L,
+            SettingsStore(this).albumSkip(track.albumId).introSec,
         )
         player.setMediaItem(item, startMs)
         player.setPlaybackSpeed(PlaybackPrefs.loadSpeed(this))

@@ -21,7 +21,7 @@ import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
 
 /**
- * 2026-12-28 进度回写（默认开）+ 官方领时长入口回归：
+ * 2026-12-28 进度回写（默认开）回归：
  * 开关默认开且关时不入队；队列同集只留最新、成功才删、失败退避、
  * 接口不支持冷却；历史签名 ASCII 小写；上下文从 Cookie 解析。
  */

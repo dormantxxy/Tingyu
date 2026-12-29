@@ -83,10 +83,6 @@ fun SettingsScreen(
     onQuality: (AudioQuality) -> Unit,
     audioEffect: AudioEffectPreset = AudioEffectPreset.OFF,
     onAudioEffect: ((AudioEffectPreset) -> Unit)? = null,
-    skipIntroSec: Int = 0,
-    onSkipIntroSec: ((Int) -> Unit)? = null,
-    skipOutroSec: Int = 0,
-    onSkipOutroSec: ((Int) -> Unit)? = null,
     downloadsCount: Int,
     downloadsTotalBytes: Long,
     onClearDownloads: (() -> Unit)?,
@@ -102,14 +98,12 @@ fun SettingsScreen(
     cloudWritebackEnabled: Boolean = true,
     onCloudWritebackEnabled: ((Boolean) -> Unit)? = null,
     cloudWritebackStatus: String = "已打开：播放进度会同步回官方云端历史",
-    onOpenRewardDuration: (() -> Unit)? = null,
     bottomInset: androidx.compose.ui.unit.Dp = 190.dp,
     onBack: () -> Unit,
 ) {
-    var editingSkip by remember { mutableStateOf<String?>(null) }
-    // 音效与跳过分开折叠（2026-12-29 lin 要求整理）：音效默认展开、跳过默认收起
+    // 音效独立折叠；跳过片头片尾已改每本专辑独立、放播放页设置
+    // （2026-12-29 lin 要求），设置页不再有全局跳过。
     var audioExpanded by remember { mutableStateOf(true) }
-    var skipExpanded by remember { mutableStateOf(false) }
     var confirmClearCache by remember { mutableStateOf(false) }
     var confirmClearHistory by remember { mutableStateOf(false) }
     // 两段确认 4 秒不点自动取消；条数清零后确认态一并复位，
@@ -228,9 +222,9 @@ fun SettingsScreen(
         SettingsCard {
             listOf(
                 AudioEffectPreset.OFF to ("原声" to "不加任何音效"),
-                AudioEffectPreset.SLEEP to ("助眠" to "大幅压低高频，声音明显变闷变柔"),
-                AudioEffectPreset.VOCAL to ("清澈人声" to "大幅提人声清晰度并提响度"),
-                AudioEffectPreset.SURROUND to ("环绕" to "虚拟环绕加低音增强，耳机更明显"),
+                AudioEffectPreset.SLEEP to ("助眠" to "高频渐进收柔，夜里不刺耳"),
+                AudioEffectPreset.VOCAL to ("清澈人声" to "收低频浑浊，轻提人声清晰度"),
+                AudioEffectPreset.SURROUND to ("环绕" to "适度拉开声场，低音不轰头，耳机更明显"),
             ).forEachIndexed { index, (value, texts) ->
                 if (index > 0) SettingsDivider()
                 val selected = audioEffect == value
@@ -262,42 +256,9 @@ fun SettingsScreen(
         }
         Spacer(Modifier.height(28.dp))
 
-        // 跳过片头片尾（独立折叠）：秒数用户自定义输入，不要预设档位
-        CollapsibleSettingsSection(
-            title = "跳过片头片尾",
-            summary = "片头 ${if (skipIntroSec > 0) "$skipIntroSec 秒" else "关"} · " +
-                "片尾 ${if (skipOutroSec > 0) "$skipOutroSec 秒" else "关"}",
-            expanded = skipExpanded,
-            onToggle = { skipExpanded = !skipExpanded },
-        )
-        if (skipExpanded) {
-        Spacer(Modifier.height(12.dp))
-        SettingsCard {
-            SkipSecondsRow(
-                title = "跳过片头",
-                subtitle = "新集起播自动跳过开头，秒数自己填",
-                seconds = skipIntroSec,
-                editing = editingSkip == "intro",
-                onToggleEdit = { editingSkip = if (editingSkip == "intro") null else "intro" },
-                onSave = { onSkipIntroSec?.invoke(it); editingSkip = null },
-            )
-            SettingsDivider()
-            SkipSecondsRow(
-                title = "跳过片尾",
-                subtitle = "剩余进入片尾自动下一集，秒数自己填",
-                seconds = skipOutroSec,
-                editing = editingSkip == "outro",
-                onToggleEdit = { editingSkip = if (editingSkip == "outro") null else "outro" },
-                onSave = { onSkipOutroSec?.invoke(it); editingSkip = null },
-            )
-        }
-        }
-        Spacer(Modifier.height(28.dp))
-
-        // 账号同步与权益：进度回写默认开（非官方上报路径，有风控风险，
-        // 用户可在设置里关闭）；看视频领时长去官方 App 真看真领，
-        // 本 App 不代领、不伪造广告完成。
-        SettingsSection("账号同步与权益", "进度同步 · 领时长")
+        // 账号同步：进度回写默认开（非官方上报路径，有风控风险，
+        // 用户可在设置里关闭）。
+        SettingsSection("账号同步", "进度同步")
         Spacer(Modifier.height(12.dp))
         SettingsCard {
             CloudWritebackRow(
@@ -305,12 +266,6 @@ fun SettingsScreen(
                 status = cloudWritebackStatus,
                 onEnabledChange = onCloudWritebackEnabled,
             )
-            SettingsDivider()
-            SettingsRow(
-                title = "看视频领时长",
-                subtitle = "打开官方喜马拉雅完成广告任务，时长到账后回听屿刷新账号",
-                action = if (onOpenRewardDuration != null) "打开" else null,
-            ) { onOpenRewardDuration?.invoke() }
         }
         Spacer(Modifier.height(28.dp))
 
@@ -792,11 +747,12 @@ fun FeedbackScreen(
 
 
 /**
- * 跳过片头/片尾自定义秒数行：点行展开输入框自己填秒数（0-${'$'}MAX_SKIP_SEC），
- * -5/+5 微调，保存才生效；填 0 或点关闭即关。不要预设档位循环切换。
+ * 跳过片头/片尾自定义秒数行（播放页每本专辑独立设置共用）：
+ * 点行展开输入框自己填秒数（0-${'$'}MAX_SKIP_SEC），-5/+5 微调，
+ * 保存才生效；填 0 或点关闭即关。不要预设档位循环切换。
  */
 @Composable
-private fun SkipSecondsRow(
+fun SkipSecondsRow(
     title: String,
     subtitle: String,
     seconds: Int,

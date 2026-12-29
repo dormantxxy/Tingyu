@@ -205,11 +205,37 @@ class UiAuditScreenshotTest {
                     onToggleCacheCurrent = {},
                     onOpenAlbum = {},
                     onAddCurrentToPlaylist = {},
+                    skipIntroSec = 47,
+                    onSkipIntroSec = {},
+                    skipOutroSec = 15,
+                    onSkipOutroSec = {},
                 )
             }
         }
         shadowOf(Looper.getMainLooper()).idle()
         render(decor, "audit-06-player.png")
+
+        // 播放页跳过片头片尾展开态（每本专辑独立，入口在功能面板下方）
+        activity.setContent {
+            XmlyTheme {
+                PlayerScreen(
+                    PlayerController(activity, connectService = false),
+                    onBack = {},
+                    onOpenComments = {},
+                    onToggleCacheCurrent = {},
+                    onOpenAlbum = {},
+                    onAddCurrentToPlaylist = {},
+                    skipIntroSec = 47,
+                    onSkipIntroSec = {},
+                    skipOutroSec = 15,
+                    onSkipOutroSec = {},
+                    skipInitiallyExpanded = true,
+                )
+            }
+        }
+        shadowOf(Looper.getMainLooper()).idle()
+        swipeUp(decor)
+        render(decor, "audit-06b-player-skip-expanded.png")
 
         activity.setContent {
             XmlyTheme {
@@ -369,7 +395,6 @@ class UiAuditScreenshotTest {
                         cloudWritebackEnabled = true,
                         onCloudWritebackEnabled = {},
                         cloudWritebackStatus = "已同步到官方云端历史 · 上次 12-28 11:58",
-                        onOpenRewardDuration = {},
                         onBack = {},
                     )
                 }
@@ -435,10 +460,6 @@ class UiAuditScreenshotTest {
                         onQuality = {},
                         audioEffect = com.lin.xmly.data.AudioEffectPreset.VOCAL,
                         onAudioEffect = {},
-                        skipIntroSec = 30,
-                        onSkipIntroSec = {},
-                        skipOutroSec = 15,
-                        onSkipOutroSec = {},
                         downloadsCount = 0,
                         downloadsTotalBytes = 0,
                         onClearDownloads = {},

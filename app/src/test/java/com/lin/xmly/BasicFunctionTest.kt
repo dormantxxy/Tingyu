@@ -5,6 +5,7 @@ import com.lin.xmly.api.Track
 import com.lin.xmly.data.DownloadStore
 import com.lin.xmly.api.XimalayaApi
 import com.lin.xmly.data.HistoryStore
+import com.lin.xmly.data.SettingsStore
 import com.lin.xmly.ui.albumHeaderCollapse
 import com.lin.xmly.ui.vipRemainingText
 import com.lin.xmly.data.AudioEffectPreset
@@ -14,6 +15,7 @@ import com.lin.xmly.player.shouldSkipOutro
 import com.lin.xmly.player.bassBoostStrength
 import com.lin.xmly.player.loudnessGainMb
 import com.lin.xmly.player.parseSkipSeconds
+import com.lin.xmly.player.rampValue
 import com.lin.xmly.player.virtualizerStrength
 import org.junit.Assert.assertNull
 import org.json.JSONArray
@@ -189,21 +191,41 @@ class BasicFunctionTest {
 
     @Test
     fun audioEffectPresetsAndSkipIntroOutro() {
-        // 助眠压高频、人声提中高频、环绕开虚拟环绕
-        // 增益要明显可听（lin 真机反馈没效果后拉满）：助眠高频 -12dB 起、
-        // 人声中频 +9dB 起、环绕深 V 形
-        assertTrue(eqGainMb(AudioEffectPreset.SLEEP, 12000) <= -1200)
-        assertTrue(eqGainMb(AudioEffectPreset.SLEEP, 6000) <= -1200)
-        assertTrue(eqGainMb(AudioEffectPreset.VOCAL, 2000) >= 900)
-        assertTrue(eqGainMb(AudioEffectPreset.VOCAL, 100) <= -600)
-        assertTrue(eqGainMb(AudioEffectPreset.SURROUND, 100) >= 900)
-        assertTrue(eqGainMb(AudioEffectPreset.SURROUND, 2000) <= -600)
-        assertEquals(1000, virtualizerStrength(AudioEffectPreset.SURROUND).toInt())
-        assertTrue(bassBoostStrength(AudioEffectPreset.SURROUND) > 0)
-        assertTrue(loudnessGainMb(AudioEffectPreset.VOCAL) >= 500)
+        // 三款音效细化（2026-12-29）：锚点曲线平滑插值、增益适度，
+        // 不再拉满阶梯跳变；仍明显可听但不闷死/不刺/不轰头
+        // 助眠：高频渐进收柔且单调下降，低频保厚度
+        assertTrue(eqGainMb(AudioEffectPreset.SLEEP, 8000) in -900..-700)
+        assertTrue(eqGainMb(AudioEffectPreset.SLEEP, 250) >= -100)
+        val sleepFreqs = listOf(500, 1000, 2000, 4000, 8000, 12000)
+        val sleepGains = sleepFreqs.map { eqGainMb(AudioEffectPreset.SLEEP, it) }
+        assertEquals(sleepGains.sortedDescending(), sleepGains)
+        // 平滑：相邻频率不阶梯跳变（旧版 3k->4k 跳 400mB）
+        assertTrue(
+            kotlin.math.abs(
+                eqGainMb(AudioEffectPreset.SLEEP, 4000) -
+                    eqGainMb(AudioEffectPreset.SLEEP, 3000)
+            ) < 200
+        )
+        // 清澈人声：收浑浊、临场峰值适度不刺
+        assertTrue(eqGainMb(AudioEffectPreset.VOCAL, 60) <= -500)
+        assertTrue(eqGainMb(AudioEffectPreset.VOCAL, 3500) in 300..450)
+        assertTrue(eqGainMb(AudioEffectPreset.VOCAL, 3500) >
+            eqGainMb(AudioEffectPreset.VOCAL, 10000))
+        // 环绕：浅微笑，中频不挖空、低高不拉满
+        assertTrue(eqGainMb(AudioEffectPreset.SURROUND, 60) in 250..450)
+        assertTrue(eqGainMb(AudioEffectPreset.SURROUND, 1000) >= -150)
+        assertTrue(eqGainMb(AudioEffectPreset.SURROUND, 12000) in 250..450)
+        // 强度适度不拉满
+        assertTrue(virtualizerStrength(AudioEffectPreset.SURROUND).toInt() in 400..800)
+        assertTrue(bassBoostStrength(AudioEffectPreset.SURROUND).toInt() in 1..500)
+        assertTrue(loudnessGainMb(AudioEffectPreset.VOCAL) in 100..400)
         assertEquals(0, eqGainMb(AudioEffectPreset.OFF, 2000))
-        assertTrue(virtualizerStrength(AudioEffectPreset.SURROUND) > 0)
         assertEquals(0, virtualizerStrength(AudioEffectPreset.SLEEP).toInt())
+        // 切换过渡：端点准确、中间单调缓入缓出
+        assertEquals(0, rampValue(0, 400, 0f))
+        assertEquals(400, rampValue(0, 400, 1f))
+        assertTrue(rampValue(0, 400, 0.25f) < rampValue(0, 400, 0.5f))
+        assertTrue(rampValue(0, 400, 0.5f) < rampValue(0, 400, 0.75f))
         // 片头：断点在片头内跳过，已过片头不动，短集不跳
         assertEquals(30_000L, applySkipIntro(0, 1_800_000, 30))
         assertEquals(45_000L, applySkipIntro(45_000, 1_800_000, 30))
@@ -221,6 +243,29 @@ class BasicFunctionTest {
         assertNull(parseSkipSeconds(""))
         assertNull(parseSkipSeconds("12a"))
         assertEquals(47_000L, applySkipIntro(0, 1_800_000, 47))
+    }
+
+    @Test
+    fun albumSkipIsIndependentPerAlbum() {
+        val store = SettingsStore(RuntimeEnvironment.getApplication())
+        // 没设过的书默认关，不继承别的书的值
+        store.setAlbumSkipIntro(91001, 0); store.setAlbumSkipOutro(91001, 0)
+        store.setAlbumSkipIntro(91002, 0); store.setAlbumSkipOutro(91002, 0)
+        store.setAlbumSkipIntro(91001, 47)
+        store.setAlbumSkipOutro(91001, 15)
+        assertEquals(47, store.albumSkip(91001).introSec)
+        assertEquals(15, store.albumSkip(91001).outroSec)
+        assertEquals(0, store.albumSkip(91002).introSec)
+        assertEquals(0, store.albumSkip(91002).outroSec)
+        store.setAlbumSkipIntro(91002, 90)
+        assertEquals(47, store.albumSkip(91001).introSec)
+        assertEquals(90, store.albumSkip(91002).introSec)
+        // 无专辑信息一律关、写不进去；超上限截断
+        assertEquals(0, store.albumSkip(0).introSec)
+        store.setAlbumSkipIntro(0, 30)
+        assertEquals(0, store.albumSkip(0).introSec)
+        store.setAlbumSkipOutro(91001, 9999)
+        assertEquals(600, store.albumSkip(91001).outroSec)
     }
 
     @Test
