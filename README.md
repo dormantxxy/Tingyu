@@ -3,7 +3,7 @@
 采用 HyperOS 风格，保留大标题、横滑频道栏和随封面变化的播放器背景。
 迷你播放器与底部导航合并，切换首页、订阅和我的时保留浏览位置。
 
-**源码版本 0.7.2-AI.15** · [已发布的安装包](https://github.com/xxhh445/Tingyu/releases/latest)
+**源码版本 0.8.0** · [已发布的安装包](https://github.com/xxhh445/Tingyu/releases/latest)
 
 > 仅供个人学习测试，不商用、不上架。只播账号本身有权听的内容，
 > 不做付费绕过。非喜马拉雅官方产品。
@@ -101,10 +101,11 @@ JAVA_HOME=~/workspace/android-tools/jdk21 \
 
 ### 发布签名
 
-默认的 `assembleRelease` 生成未签名的 arm64-v8a APK。发布前须在仓库外用原密钥签名，
+默认的 `assembleRelease` 生成未签名的 arm64-v8a APK。发布前须在仓库外用发布密钥签名，
 使用 `apksigner verify --print-certs` 核对证书，并确认包名为 `com.lin.xmly`。
-v0.7.2 的签名证书 SHA-256 为
-`a8e749aed3c87afc04712365b2c850b8507e5c736b482c42ddb1fae32b5e7cd4`。
+0.8.0 起更换了签名证书，SHA-256 为
+`e23a9a07564d7a4cd299dfc78426fe638ee40a22bad4092c0bf60a535dc3fb69`。
+从 0.7.2 及更早版本升级需先卸载旧版再安装，安装后需重新登录。
 请勿将密钥库或密码提交到仓库。
 
 ## 说明
