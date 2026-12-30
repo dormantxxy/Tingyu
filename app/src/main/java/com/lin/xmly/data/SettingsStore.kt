@@ -24,6 +24,17 @@ data class AlbumSkip(val introSec: Int = 0, val outroSec: Int = 0)
 class SettingsStore(context: Context) {
     private val prefs = context.getSharedPreferences("xmly_settings", Context.MODE_PRIVATE)
 
+    fun transcriptSize(full: Boolean): Int =
+        prefs.getInt(if (full) "book_text_sp" else "focus_text_sp", if (full) 21 else 26).coerceIn(14, 36)
+
+    fun saveTranscriptSize(full: Boolean, sp: Int) {
+        prefs.edit().putInt(if (full) "book_text_sp" else "focus_text_sp", sp.coerceIn(14, 36)).apply()
+    }
+
+    var duckNotifications: Boolean
+        get() = prefs.getBoolean("duck_notifications", false)
+        set(value) { prefs.edit().putBoolean("duck_notifications", value).apply() }
+
     var quality: AudioQuality
         get() = runCatching {
             AudioQuality.valueOf(

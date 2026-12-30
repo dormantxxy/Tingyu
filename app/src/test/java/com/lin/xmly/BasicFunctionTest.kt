@@ -6,7 +6,6 @@ import com.lin.xmly.data.DownloadStore
 import com.lin.xmly.api.XimalayaApi
 import com.lin.xmly.data.HistoryStore
 import com.lin.xmly.data.SettingsStore
-import com.lin.xmly.ui.albumHeaderCollapse
 import com.lin.xmly.ui.vipRemainingText
 import com.lin.xmly.data.AudioEffectPreset
 import com.lin.xmly.player.applySkipIntro
@@ -266,14 +265,6 @@ class BasicFunctionTest {
         assertEquals(0, store.albumSkip(0).introSec)
         store.setAlbumSkipOutro(91001, 9999)
         assertEquals(600, store.albumSkip(91001).outroSec)
-    }
-
-    @Test
-    fun albumHeaderCollapseFollowsScroll() {
-        assertEquals(0f, albumHeaderCollapse(0, 0, 3f), 0.001f)
-        assertEquals(0.5f, albumHeaderCollapse(0, 240, 3f), 0.001f)
-        assertEquals(1f, albumHeaderCollapse(0, 9999, 3f), 0.001f)
-        assertEquals(1f, albumHeaderCollapse(2, 0, 3f), 0.001f)
     }
 
     @Test

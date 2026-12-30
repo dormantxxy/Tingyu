@@ -1,11 +1,18 @@
 package com.lin.xmly.ui
 
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.runtime.rememberCoroutineScope
+import kotlinx.coroutines.launch
 import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.foundation.Canvas
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Size
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -15,6 +22,7 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
@@ -40,6 +48,11 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.key
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.foundation.verticalScroll
@@ -60,12 +73,16 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.asImageBitmap
-import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInRoot
+import top.yukonga.miuix.kmp.icon.extended.More
+import top.yukonga.miuix.kmp.icon.extended.MoreCircle
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.lin.xmly.api.Album
@@ -88,7 +105,6 @@ import top.yukonga.miuix.kmp.icon.extended.AddCircle
 import top.yukonga.miuix.kmp.icon.extended.Back
 import top.yukonga.miuix.kmp.icon.extended.ContactsCircle
 import top.yukonga.miuix.kmp.icon.extended.Download
-import top.yukonga.miuix.kmp.icon.extended.ExpandMore
 import top.yukonga.miuix.kmp.icon.extended.Messages
 import top.yukonga.miuix.kmp.icon.extended.Playlist
 import top.yukonga.miuix.kmp.icon.extended.Search
@@ -170,7 +186,6 @@ fun HomeScreen(
     message: String?,
     onSearch: (String) -> Unit,
     onOpenAlbum: (Album) -> Unit,
-    continueLabel: String? = null,
     onPlayAlbum: ((Album) -> Unit)? = null,
     cloudHistory: List<CloudHistoryItem> = emptyList(),
     history: List<HistoryItem> = emptyList(),
@@ -186,15 +201,14 @@ fun HomeScreen(
         "娱乐", "外语", "个人成长", "商业财经", "广播剧",
     ),
     feedTitle: String = "为你推荐",
+    searchResults: Boolean = false,
     // 搜索历史：搜索框聚焦且输入为空时展示，点词直接搜，× 删单条。
     searchHistory: List<String> = emptyList(),
     onRemoveSearchHistory: (String) -> Unit = {},
     onClearSearchHistory: () -> Unit = {},
     bottomInset: androidx.compose.ui.unit.Dp = 190.dp,
-    // 继续收听「正在听」标记的真实播放状态，供 MainActivity 传
-    // player.currentTrack?.id / player.isPlaying。默认 -1 = 未传，
-    // 保持旧行为（首卡标「正在听」）；显式传 null = 当前无播放。
-    currentTrackId: Long? = -1L,
+    // 只有播放器中确实选中的集才标记播放或暂停。
+    currentTrackId: Long? = null,
     isPlaying: Boolean = false,
     // 加载更多放列表底部，滑到底才出现；浮层常驻会遮挡首页内容。
     canLoadMore: Boolean = false,
@@ -202,6 +216,12 @@ fun HomeScreen(
     onLoadMore: (() -> Unit)? = null,
 ) {
     var searchFocused by remember { mutableStateOf(false) }
+    val focus = LocalFocusManager.current
+    fun submit(term: String) {
+        if (term.isBlank()) return
+        focus.clearFocus()
+        onSearch(term.trim())
+    }
     val hour = remember { java.util.Calendar.getInstance().get(java.util.Calendar.HOUR_OF_DAY) }
     val greeting = when (hour) {
         in 5..10 -> "早上好"
@@ -236,30 +256,16 @@ fun HomeScreen(
         verticalArrangement = Arrangement.spacedBy(XmlySpace.Gap),
     ) {
         item {
-            Spacer(Modifier.height(14.dp))
-            Row(verticalAlignment = Alignment.Bottom) {
-                Text("听屿", style = XmlyType.Display, color = XmlyColors.TextPrimary)
-                Spacer(Modifier.weight(1f))
-                Text(
-                    (listening.firstOrNull()?.albumTitle?.takeIf { it.isNotBlank() }?.take(8)
-                        ?: continueLabel)?.let { "$greeting，继续听$it" }
-                        ?: "$greeting，今天想听点什么",
-                    style = XmlyType.Meta, color = XmlyColors.TextSecondary,
-                    maxLines = 1, overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.padding(bottom = 6.dp),
-                )
+            PageHeader("听屿") {
+                Text(greeting, style = XmlyType.BodyRegular, color = XmlyColors.TextSecondary)
             }
-            Spacer(Modifier.height(16.dp))
-            // 搜索框：内容层内元素，用降级玻璃（半透 + 高光描边 + 柔影）
+            Spacer(Modifier.height(8.dp))
             Row(
-                modifier = Modifier.entrance(0).fillMaxWidth()
-                    .shadow(12.dp, CircleShape, clip = false,
-                        ambientColor = XmlyColors.Shadow.copy(alpha = 0.07f),
-                        spotColor = XmlyColors.Shadow.copy(alpha = 0.10f))
+                modifier = Modifier.fillMaxWidth()
                     .clip(CircleShape)
-                    .background(XmlyColors.GlassFallback)
-                    .border(0.8.dp, XmlyColors.GlassBorder, CircleShape)
-                    .padding(horizontal = 18.dp, vertical = 14.dp),
+                    .background(XmlyColors.Card)
+                    .border(1.dp, if (searchFocused) XmlyColors.Accent else XmlyColors.CardBorder, CircleShape)
+                    .padding(start = 18.dp, end = 8.dp).heightIn(min = 50.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Icon(
@@ -269,7 +275,7 @@ fun HomeScreen(
                     modifier = Modifier.size(20.dp),
                 )
                 Spacer(Modifier.width(10.dp))
-                Box(Modifier.weight(1f)) {
+                Box(Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
                     if (keyword.isEmpty()) {
                         Text("搜索专辑", style = XmlyType.BodyRegular,
                             color = XmlyColors.TextTertiary)
@@ -280,39 +286,39 @@ fun HomeScreen(
                         singleLine = true,
                         keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
                         keyboardActions = KeyboardActions(onSearch = {
-                            if (keyword.isNotBlank()) onSearch(keyword.trim())
+                            submit(keyword)
                         }),
-                        textStyle = TextStyle(fontSize = 15.sp, color = XmlyColors.TextPrimary),
+                        textStyle = XmlyType.BodyRegular.copy(color = XmlyColors.TextPrimary),
                         cursorBrush = SolidColor(XmlyColors.Accent),
                         modifier = Modifier.fillMaxWidth()
-                            .onFocusChanged { searchFocused = it.isFocused },
+                            .onFocusChanged { searchFocused = it.isFocused }.padding(vertical = 12.dp),
                     )
                 }
-                if (keyword.isNotBlank()) {
-                    Text(
-                        "搜索", style = XmlyType.BodyRegular, fontWeight = FontWeight.SemiBold,
-                        color = XmlyColors.Accent,
-                        modifier = Modifier.pressClickable(scale = 0.92f) { onSearch(keyword.trim()) }
-                            .padding(horizontal = 4.dp, vertical = 2.dp),
-                    )
+                if (keyword.isNotEmpty()) {
+                    Box(Modifier.size(44.dp).clip(CircleShape).semantics { contentDescription = "清空搜索" }
+                        .pressClickable { onKeywordChange("") }, contentAlignment = Alignment.Center) {
+                        Text("×", style = XmlyType.Title, color = XmlyColors.TextSecondary)
+                    }
+                    TextAction("搜索", enabled = keyword.isNotBlank(), accent = true) { submit(keyword) }
                 }
             }
             if (searchFocused && keyword.isBlank() && searchHistory.isNotEmpty()) {
                 SearchHistoryPanel(
                     history = searchHistory,
-                    onPick = { term -> onKeywordChange(term); onSearch(term) },
+                    onPick = { term -> onKeywordChange(term); submit(term) },
                     onRemove = onRemoveSearchHistory,
                     onClear = onClearSearchHistory,
                 )
             }
             Spacer(Modifier.height(16.dp))
             Row(
-                modifier = Modifier.entrance(1).horizontalScroll(rememberScrollState()),
+                modifier = Modifier.horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 channels.forEachIndexed { i, c ->
-                    ChannelPill(c, selected = channel == i, iconKind = channelIconKind(c)) {
+                    ChannelPill(c, selected = !searchResults && channel == i, iconKind = channelIconKind(c)) {
                         // 推荐走 guessYouLike 真推荐流，其余走真分类专辑接口
+                        focus.clearFocus()
                         onChannelChange(i)
                     }
                 }
@@ -326,57 +332,38 @@ fun HomeScreen(
                 Text(it, style = XmlyType.Meta, color = XmlyColors.Accent, lineHeight = 19.sp)
             }
         }
-        if (listening.isNotEmpty() && onPlayHistory != null) {
+        if (!searchResults && listening.isNotEmpty() && onPlayHistory != null) {
             item {
-                Spacer(Modifier.height(6.dp))
-                Row(verticalAlignment = Alignment.Bottom) {
-                    Text("继续收听", style = XmlyType.Section, color = XmlyColors.TextPrimary)
-                    Spacer(Modifier.weight(1f))
-                    Text(
-                        when {
-                            listening.all { it.cloud } -> "账号云端同步"
-                            listening.none { it.cloud } -> "本机记录"
-                            else -> "云端 + 本机"
-                        },
-                        style = XmlyType.Caption, color = XmlyColors.TextTertiary)
-                }
+                FeedHeading("继续收听", when {
+                    listening.all { it.cloud } -> "云端记录"
+                    listening.none { it.cloud } -> "本机记录"
+                    else -> "云端与本机"
+                })
                 Spacer(Modifier.height(12.dp))
                 ListeningRow(listening, onPlayHistory, currentTrackId, isPlaying)
             }
         }
-        if (albums.isNotEmpty()) {
-            item {
-                Spacer(Modifier.height(6.dp))
-                Row(verticalAlignment = Alignment.Bottom) {
-                    Text(feedTitle, style = XmlyType.Section, color = XmlyColors.TextPrimary)
-                    Spacer(Modifier.weight(1f))
-                    Text("左右滑换一本", style = XmlyType.Caption, color = XmlyColors.TextTertiary)
-                }
-                Spacer(Modifier.height(12.dp))
-                HeroCarousel(albums.take(5), onOpenAlbum, onPlayAlbum ?: onOpenAlbum)
-            }
-            item {
-                Spacer(Modifier.height(10.dp))
-                Row(verticalAlignment = Alignment.Bottom) {
-                    Text("热播榜", style = XmlyType.Section, color = XmlyColors.TextPrimary)
-                    Spacer(Modifier.weight(1f))
-                    Text("按播放量", style = XmlyType.Caption, color = XmlyColors.TextTertiary)
-                }
-                Spacer(Modifier.height(12.dp))
-                RankCard(albums.sortedByDescending { it.playCount }.take(5), onOpenAlbum)
-            }
-            if (albums.size > 5) {
+        if (albums.isNotEmpty() && !(searchResults && loading)) {
+            if (!searchResults) {
                 item {
-                    Spacer(Modifier.height(10.dp))
-                    Row(verticalAlignment = Alignment.Bottom) {
-                        Text("全部专辑", style = XmlyType.Section, color = XmlyColors.TextPrimary)
-                        Spacer(Modifier.weight(1f))
-                        Text("${albums.size} 本", style = XmlyType.Caption,
-                            color = XmlyColors.TextTertiary)
+                    FeedHeading(feedTitle)
+                    Spacer(Modifier.height(XmlySpace.Gap))
+                    key(channel, feedTitle) {
+                        HeroCarousel(albums.take(5), onOpenAlbum, onPlayAlbum ?: onOpenAlbum)
                     }
                 }
-                itemsIndexed(albums) { index, album ->
-                    AlbumRow(album, entranceIndex = index) { onOpenAlbum(album) }
+                if (albums.size > 5) {
+                    item {
+                        FeedHeading("热播榜", "按播放量")
+                        Spacer(Modifier.height(XmlySpace.Gap))
+                        RankCard(remember(albums) { albums.sortedByDescending { it.playCount }.take(5) }, onOpenAlbum)
+                    }
+                }
+            }
+            if (searchResults || albums.size > 5) {
+                item { FeedHeading(if (searchResults) "搜索结果" else "全部专辑", "${albums.size} 本") }
+                itemsIndexed(albums) { _, album ->
+                    AlbumRow(album) { onOpenAlbum(album) }
                 }
             }
         }
@@ -420,103 +407,61 @@ private data class ListeningEntry(
     val updatedAtMs: Long = 0,
 )
 
-/**
- * 正在听 / 连续在听横滑封面卡（参考官方首页）：封面全幅 + 底部渐变 +
- * 剩余时长药丸 + 断点进度线。「正在听」按真实播放状态标：当前集
- * 播放中标「正在听」、暂停标「已暂停」，其余「连续在听」；
- * currentTrackId=-1（未传）时保持旧行为首卡标「正在听」。
- */
+/** 横向续听卡优先显示专辑和集名，进度按最近一次断点计算。 */
 @Composable
 private fun ListeningRow(
     entries: List<ListeningEntry>,
     onPlay: (Track, String, String?, Long) -> Unit,
-    currentTrackId: Long? = -1L,
+    currentTrackId: Long? = null,
     isPlaying: Boolean = false,
 ) {
-    LazyRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-        itemsIndexed(entries) { index, entry ->
-            val isCurrent = currentTrackId != null && currentTrackId > 0 &&
-                entry.track.id == currentTrackId
-            val stateLabel = when {
-                isCurrent && isPlaying -> "正在听"
-                isCurrent -> "已暂停"
-                currentTrackId == -1L && index == 0 -> "正在听"
-                else -> "连续在听"
-            }
-            val durationMs = entry.track.durationSec * 1000L
-            val remainMs = durationMs - entry.positionMs
-            val pill = when {
-                durationMs > 0 && remainMs in 1..3_600_000 ->
-                    "剩${(remainMs + 59_999) / 60_000}分钟"
-                entry.positionMs > 5_000 -> "上次听到 ${formatMs(entry.positionMs)}"
-                else -> "继续播放"
-            }
-            Box(
-                Modifier.entrance(index, key = entry.track.id)
-                    .width(148.dp).height(196.dp)
-                    .shadow(14.dp, RoundedCornerShape(20.dp), clip = false,
-                        ambientColor = XmlyColors.Shadow.copy(alpha = 0.14f),
-                        spotColor = XmlyColors.Shadow.copy(alpha = 0.20f))
-                    .clip(RoundedCornerShape(20.dp))
-                    .pressClickable(scale = 0.97f) {
-                        onPlay(entry.track, entry.albumTitle, entry.coverUrl, entry.positionMs)
-                    }
-            ) {
-                CoverImage(entry.coverUrl, Modifier.fillMaxSize(),
-                    corner = 20.dp, placeholderIconSize = 40.dp)
-                Box(
-                    Modifier.fillMaxSize().background(
-                        Brush.verticalGradient(
-                            0.42f to Color.Transparent,
-                            1f to Color.Black.copy(alpha = 0.72f),
-                        )
-                    )
-                )
-                Column(
-                    Modifier.align(Alignment.BottomStart).fillMaxWidth()
-                        .padding(start = 12.dp, end = 12.dp, bottom = 12.dp)
-                ) {
-                    Text(
-                        stateLabel,
-                        style = XmlyType.Meta, fontWeight = FontWeight.SemiBold,
-                        color = Color.White,
-                    )
-                    Spacer(Modifier.height(2.dp))
-                    Text(
-                        entry.albumTitle.ifBlank { entry.track.title },
-                        style = XmlyType.Caption, color = Color.White.copy(alpha = 0.82f),
-                        maxLines = 1, overflow = TextOverflow.Ellipsis,
-                    )
-                    Spacer(Modifier.height(8.dp))
-                    Row(
-                        Modifier.clip(CircleShape)
-                            .background(Color.White.copy(alpha = 0.22f))
-                            .border(0.6.dp, Color.White.copy(alpha = 0.35f), CircleShape)
-                            .padding(horizontal = 10.dp, vertical = 5.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        PlayPauseGlyph(
-                            playing = isCurrent && isPlaying,
-                            color = Color.White, size = 11.dp,
-                        )
-                        Spacer(Modifier.width(5.dp))
-                        Text(if (isCurrent && isPlaying) "正在播放" else pill,
-                            style = XmlyType.Caption,
-                            fontWeight = FontWeight.SemiBold, color = Color.White,
-                            maxLines = 1)
-                    }
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
+        val width = if (entries.size == 1) maxWidth else (maxWidth * 0.89f).coerceAtMost(376.dp)
+        val state = rememberLazyListState()
+        LazyRow(state = state, flingBehavior = rememberSnapFlingBehavior(state),
+            horizontalArrangement = Arrangement.spacedBy(XmlySpace.Gap)) {
+            itemsIndexed(entries, key = { _, e -> e.track.id }) { _, entry ->
+                val current = entry.track.id == currentTrackId
+                val playing = current && isPlaying
+                val duration = entry.track.durationSec * 1000L
+                val pos = entry.positionMs.coerceAtLeast(0L)
+                val status = when {
+                    playing -> "正在播放"
+                    current -> "已暂停"
+                    duration > 0 && pos >= duration -> "已听完"
+                    pos > 0 -> "听至 ${formatMs(pos)}"
+                    else -> "继续播放"
                 }
-                // 断点进度线贴卡底
-                if (durationMs > 0 && entry.positionMs > 0) {
-                    Box(
-                        Modifier.align(Alignment.BottomStart).fillMaxWidth()
-                            .height(3.dp).background(Color.White.copy(alpha = 0.25f))
-                    ) {
-                        Box(
-                            Modifier.fillMaxWidth(
-                                (entry.positionMs.toFloat() / durationMs).coerceIn(0f, 1f)
-                            ).height(3.dp).background(XmlyColors.Accent)
-                        )
+                Row(Modifier.width(width)
+                    .clip(RoundedCornerShape(XmlyRadius.Card)).background(XmlyColors.Card)
+                    .border(0.5.dp, XmlyColors.CardBorder, RoundedCornerShape(XmlyRadius.Card))
+                    .pressClickable(0.98f) {
+                        onPlay(entry.track, entry.albumTitle, entry.coverUrl, entry.positionMs)
+                    }.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                    CoverImage(entry.coverUrl, Modifier.size(76.dp), corner = 14.dp)
+                    Spacer(Modifier.width(12.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text(entry.albumTitle.ifBlank { entry.track.title }, style = XmlyType.Body,
+                            color = XmlyColors.TextPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        if (entry.albumTitle.isNotBlank() && entry.albumTitle != entry.track.title) {
+                            Text(entry.track.title, style = XmlyType.Meta, color = XmlyColors.TextSecondary,
+                                maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                        Spacer(Modifier.height(6.dp))
+                        Text(status, style = XmlyType.Caption, fontWeight = FontWeight.Medium,
+                            color = if (current) XmlyColors.AccentDeep else XmlyColors.TextSecondary)
+                        if (duration > 0) {
+                            Spacer(Modifier.height(5.dp))
+                            Box(Modifier.fillMaxWidth().height(3.dp).clip(CircleShape).background(XmlyColors.ChipBg)) {
+                                Box(Modifier.fillMaxWidth((pos.toFloat() / duration).coerceIn(0f, 1f))
+                                    .height(3.dp).background(XmlyColors.Accent))
+                            }
+                        }
+                    }
+                    Spacer(Modifier.width(10.dp))
+                    Box(Modifier.size(38.dp).clip(CircleShape).background(XmlyColors.AccentSoft),
+                        contentAlignment = Alignment.Center) {
+                        PlayPauseGlyph(playing, XmlyColors.AccentDeep, 19.dp)
                     }
                 }
             }
@@ -524,7 +469,7 @@ private fun ListeningRow(
     }
 }
 
-/** 首页精选大卡横滑（v3）：真封面大卡 + 卡内玻璃信息条 + 页点，下一张露头。 */
+/** 推荐卡按可见中心定位页点，信息区用渐变压暗封面。 */
 @Composable
 private fun HeroCarousel(
     albums: List<Album>,
@@ -532,59 +477,55 @@ private fun HeroCarousel(
     onPlayAlbum: (Album) -> Unit,
 ) {
     val state = rememberLazyListState()
-    val current by remember { derivedStateOf { state.firstVisibleItemIndex } }
+    val current by remember(state) {
+        derivedStateOf {
+            val layout = state.layoutInfo
+            val center = (layout.viewportStartOffset + layout.viewportEndOffset) / 2
+            layout.visibleItemsInfo.minByOrNull {
+                kotlin.math.abs(it.offset + it.size / 2 - center)
+            }?.index ?: 0
+        }
+    }
     Column {
         BoxWithConstraints(Modifier.fillMaxWidth()) {
-            val cardWidth = maxWidth * 0.84f
+            val cardWidth = (maxWidth * 0.88f).coerceAtMost(400.dp)
             LazyRow(
                 state = state,
                 flingBehavior = rememberSnapFlingBehavior(state),
-                horizontalArrangement = Arrangement.spacedBy(14.dp),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                itemsIndexed(albums) { index, album ->
+                itemsIndexed(albums) { _, album ->
                     Box(
-                        Modifier.entrance(index, key = album.id).width(cardWidth).aspectRatio(0.98f)
-                            .shadow(18.dp, RoundedCornerShape(28.dp), clip = false,
-                                ambientColor = XmlyColors.Shadow.copy(alpha = 0.16f),
-                                spotColor = XmlyColors.Shadow.copy(alpha = 0.22f))
-                            .clip(RoundedCornerShape(28.dp))
+                        Modifier.width(cardWidth).aspectRatio(1.15f)
+                            .clip(RoundedCornerShape(XmlyRadius.Card))
                             .pressClickable(scale = 0.985f) { onOpenAlbum(album) }
                     ) {
                         CoverImage(album.coverUrl, Modifier.fillMaxSize(),
-                            corner = 28.dp, placeholderIconSize = 54.dp)
-                        // 底部玻璃信息条
-                        Row(
-                            Modifier.align(Alignment.BottomCenter).fillMaxWidth()
-                                .padding(12.dp)
-                                .clip(RoundedCornerShape(XmlyRadius.HeroGlass))
-                                .background(XmlyColors.GlassFallback)
-                                .border(0.8.dp, XmlyColors.GlassBorder, RoundedCornerShape(XmlyRadius.HeroGlass))
-                                .padding(start = 16.dp, end = 10.dp, top = 10.dp, bottom = 10.dp),
+                            corner = XmlyRadius.Card, placeholderIconSize = 54.dp)
+                        Box(Modifier.fillMaxSize().background(Brush.verticalGradient(
+                            0f to Color.Transparent, 0.36f to Color.Transparent,
+                            0.76f to Color.Black.copy(alpha = 0.68f), 1f to Color.Black.copy(alpha = 0.88f)
+                        )))
+                        Row(Modifier.align(Alignment.BottomCenter).fillMaxWidth().padding(18.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Column(Modifier.weight(1f)) {
-                                Text(album.title, style = XmlyType.Body,
-                                    color = XmlyColors.TextPrimary, maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis)
-                                Spacer(Modifier.height(2.dp))
+                                Text(album.title, style = XmlyType.Section, lineHeight = 25.sp,
+                                    color = Color.White, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                Spacer(Modifier.height(4.dp))
                                 Text(
                                     listOfNotNull(
                                         album.anchorName,
                                         if (album.playCount > 0) "${formatCount(album.playCount)}播放" else null,
                                     ).joinToString(" · "),
-                                    style = XmlyType.Meta, color = XmlyColors.TextSecondary,
+                                    style = XmlyType.Caption, color = Color.White.copy(alpha = 0.89f),
                                     maxLines = 1, overflow = TextOverflow.Ellipsis,
                                 )
                             }
-                            Spacer(Modifier.width(10.dp))
+                            Spacer(Modifier.width(12.dp))
                             Box(
-                                Modifier.size(46.dp)
-                                    .shadow(10.dp, CircleShape, clip = false,
-                                        ambientColor = XmlyColors.Accent.copy(alpha = 0.35f),
-                                        spotColor = XmlyColors.Accent.copy(alpha = 0.40f))
-                                    .clip(CircleShape)
-                                    .background(Brush.linearGradient(
-                                        listOf(Color(0xFFF97B4A), XmlyColors.AccentDeep)))
+                                Modifier.size(48.dp).clip(CircleShape).background(XmlyColors.Accent)
+                                    .semantics { contentDescription = "播放${album.title}" }
                                     .pressClickable(scale = 0.92f) { onPlayAlbum(album) },
                                 contentAlignment = Alignment.Center,
                             ) { PlayPauseGlyph(playing = false, color = Color.White, size = 19.dp) }
@@ -595,29 +536,16 @@ private fun HeroCarousel(
         }
         if (albums.size > 1) {
             Spacer(Modifier.height(12.dp))
-            Row(
-                Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.Center,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                albums.forEachIndexed { i, _ ->
-                    val dotWidth by animateDpAsState(
-                        targetValue = if (i == current) 20.dp else 6.dp,
-                        animationSpec = XmlyMotion.tab(), label = "heroDotWidth",
-                    )
-                    val dotColor by animateColorAsState(
-                        targetValue = if (i == current) XmlyColors.Accent
-                            else XmlyColors.TextTertiary.copy(alpha = 0.35f),
-                        animationSpec = XmlyMotion.fadeInSpec(220), label = "heroDotColor",
-                    )
-                    Box(
-                        Modifier.height(6.dp)
-                            .width(dotWidth)
-                            .clip(CircleShape)
-                            .background(dotColor)
-                    )
-                    if (i < albums.lastIndex) Spacer(Modifier.width(6.dp))
+            val page by animateFloatAsState(current.toFloat(), XmlyMotion.tab(), label = "heroPage")
+            Canvas(Modifier.fillMaxWidth().height(5.dp)) {
+                val step = 16.dp.toPx()
+                val start = (size.width - albums.lastIndex * step) / 2f
+                albums.indices.forEach { i ->
+                    drawCircle(XmlyColors.TextTertiary.copy(alpha = 0.28f),
+                        size.height / 2, Offset(start + i * step, size.height / 2))
                 }
+                drawRoundRect(XmlyColors.Accent, Offset(start + (page - 0.5f) * step, 0f),
+                    Size(step, size.height), CornerRadius(size.height / 2))
             }
         }
     }
@@ -638,7 +566,7 @@ private fun RankCard(albums: List<Album>, onOpenAlbum: (Album) -> Unit) {
     ) {
         albums.forEachIndexed { i, album ->
             Row(
-                Modifier.entrance(i, key = album.id).fillMaxWidth()
+                Modifier.fillMaxWidth()
                     .pressClickable(scale = 0.99f) { onOpenAlbum(album) }
                     .padding(horizontal = 16.dp, vertical = 10.dp),
                 verticalAlignment = Alignment.CenterVertically,
@@ -646,7 +574,12 @@ private fun RankCard(albums: List<Album>, onOpenAlbum: (Album) -> Unit) {
                 Text(
                     "${i + 1}",
                     style = TextStyle(fontSize = 20.sp, fontWeight = FontWeight.Bold),
-                    color = if (i == 0) XmlyColors.Accent else XmlyColors.TextTertiary,
+                    color = when (i) {
+                        0 -> XmlyColors.AccentDeep
+                        1 -> XmlyColors.Accent
+                        2 -> if (XmlyColors.dark) Color(0xFFFFC36C) else Color(0xFFAC690F)
+                        else -> XmlyColors.TextTertiary
+                    },
                     modifier = Modifier.width(30.dp),
                 )
                 CoverImage(album.coverUrl, Modifier.size(48.dp), corner = XmlyRadius.CoverSmall)
@@ -675,13 +608,6 @@ private fun RankCard(albums: List<Album>, onOpenAlbum: (Album) -> Unit) {
 }
 
 
-/** 专辑页头部收缩比例：曲目列表上滑 160dp 内从 0 到 1，滑过首项直接全收。 */
-internal fun albumHeaderCollapse(firstIndex: Int, firstOffsetPx: Int, density: Float): Float {
-    if (firstIndex > 0) return 1f
-    if (density <= 0f) return 0f
-    return (firstOffsetPx / density / 160f).coerceIn(0f, 1f)
-}
-
 @Composable
 fun AlbumScreen(
     album: Album,
@@ -697,7 +623,7 @@ fun AlbumScreen(
     cachedIds: Set<Long> = emptySet(),
     downloadProgress: Map<Long, Float> = emptyMap(),
     onToggleDownload: ((Track) -> Unit)? = null,
-    onBatchDownload: (() -> Unit)? = null,
+    onBatchDownload: ((Set<Long>) -> Unit)? = null,
     batchDownloadBusy: Boolean = false,
     onOpenComments: (() -> Unit)? = null,
     onAddToPlaylist: ((Track) -> Unit)? = null,
@@ -708,14 +634,45 @@ fun AlbumScreen(
 ) {
     // 上滑曲目列表时头部收缩（封面变小、简介/标签收起），给列表让高度
     val trackListState = rememberLazyListState()
-    val density = LocalDensity.current.density
-    val collapse by remember {
+    var reversed by rememberSaveable(album.id) { mutableStateOf(false) }
+    var picker by remember(album.id) { mutableStateOf<EpisodeMode?>(null) }
+    var locatedId by remember(album.id) { mutableStateOf<Long?>(null) }
+    LaunchedEffect(locatedId) {
+        if (locatedId != null) {
+            delay(1600)
+            locatedId = null
+        }
+    }
+    val scope = rememberCoroutineScope()
+    val current = remember(tracks, currentTrackId) { tracks.indexOfFirst { it.id == currentTrackId } }
+    fun locate(index: Int) {
+        val row = episodeIndex(index, tracks.size, reversed)
+        scope.launch {
+            trackListState.scrollToItem(row)
+            locatedId = tracks[index].id
+        }
+    }
+    if (tracks.isNotEmpty()) picker?.let { mode ->
+        EpisodePicker(mode, tracks, reversed, currentTrackId, cachedIds, downloadProgress.keys.toSet(),
+            loading, onLoadMore.takeIf { canLoadMore },
+            onJump = { index -> picker = null; locate(index) },
+            onDownload = { ids ->
+                picker = null
+                if (!batchDownloadBusy) onBatchDownload?.invoke(ids)
+            },
+            onDismiss = { picker = null })
+    }
+    val windowHeight = androidx.compose.ui.platform.LocalConfiguration.current.screenHeightDp.dp
+    val compact = windowHeight - bottomInset < 460.dp
+    val tiny = windowHeight - bottomInset < 330.dp
+    val collapse by remember(compact, trackListState) {
         derivedStateOf {
-            albumHeaderCollapse(
-                trackListState.firstVisibleItemIndex,
-                trackListState.firstVisibleItemScrollOffset,
-                density,
-            )
+            val first = trackListState.firstVisibleItemIndex
+            if (compact || first >= 3) 1f else {
+                // 按当前行的实际高度累计，越过第一行时不直接从半展开跳到全收起。
+                val rowPx = trackListState.layoutInfo.visibleItemsInfo.firstOrNull { it.index == first }?.size ?: 0
+                albumHeaderCollapse(first, trackListState.firstVisibleItemScrollOffset, rowPx)
+            }
         }
     }
     Column(
@@ -723,94 +680,88 @@ fun AlbumScreen(
             .padding(horizontal = XmlySpace.Page)
     ) {
         Spacer(Modifier.height(8.dp))
-        // 返回钮在捕获层内，只能用降级玻璃，不能 drawBackdrop 自身所在层
-        GlassCircleButton(onClick = onBack) {
-            Icon(
-                imageVector = MiuixIcons.Regular.Back,
-                contentDescription = "返回",
-                tint = XmlyColors.TextPrimary,
-                modifier = Modifier.size(20.dp),
-            )
-        }
-        Spacer(Modifier.height((18 - 10 * collapse).dp))
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            CoverImage(
-                album.coverUrl,
-                Modifier.size((112 - 60 * collapse).dp).shadow(16.dp, RoundedCornerShape(XmlyRadius.CoverMedium),
-                    clip = false,
-                    ambientColor = XmlyColors.Accent.copy(alpha = 0.22f),
-                    spotColor = XmlyColors.Accent.copy(alpha = 0.28f)),
-                corner = XmlyRadius.CoverMedium,
-            )
-            Spacer(Modifier.width((18 - 6 * collapse).dp))
-            Column(Modifier.weight(1f)) {
-                Text(album.title, style = XmlyType.Title,
-                    color = XmlyColors.TextPrimary, maxLines = if (collapse > 0.6f) 1 else 2, overflow = TextOverflow.Ellipsis)
-                album.anchorName?.let {
-                    Spacer(Modifier.height(5.dp))
-                    Text(it, style = XmlyType.BodyRegular, color = XmlyColors.TextSecondary,
-                        maxLines = 1, overflow = TextOverflow.Ellipsis)
-                }
-                if (collapse < 1f) {
-                Spacer(Modifier.height((10 * (1 - collapse)).dp))
-                Row(
-                    Modifier.height((30 * (1 - collapse)).dp)
-                        .graphicsLayer { alpha = 1 - collapse }
-                        .horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    if (album.playCount > 0) MetaChip("${formatCount(album.playCount)} 播放")
-                    if (album.trackCount > 0) MetaChip("${album.trackCount} 集")
-                    if (album.isPaid) MetaChip("付费", accent = true)
-                }
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            GlassCircleButton(onClick = onBack) {
+                Icon(MiuixIcons.Regular.Back, "返回", Modifier.size(20.dp), tint = XmlyColors.TextPrimary)
+            }
+            if (tiny) {
+                Text(album.title, Modifier.weight(1f).padding(horizontal = 8.dp), style = XmlyType.Body,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis, color = XmlyColors.TextPrimary)
+            } else Spacer(Modifier.weight(1f))
+            if (onOpenComments != null) TextAction("评论", action = onOpenComments)
+            if (onBatchDownload != null && tracks.isNotEmpty()) {
+                TextAction(if (batchDownloadBusy) "缓存中…" else "批量缓存", !batchDownloadBusy) {
+                    picker = EpisodeMode.Download
                 }
             }
         }
-        if (collapse < 1f) album.intro?.takeIf { it.isNotBlank() }?.let {
-            Spacer(Modifier.height((16 * (1 - collapse)).dp))
-            Text(it, style = XmlyType.BodyRegular.copy(fontSize = 14.sp),
-                color = XmlyColors.TextSecondary,
-                maxLines = 3, overflow = TextOverflow.Ellipsis, lineHeight = 21.sp,
-                modifier = Modifier.height((63 * (1 - collapse)).dp)
-                    .graphicsLayer { alpha = 1 - collapse })
+        if (!tiny) {
+            Spacer(Modifier.height((18 - 10 * collapse).dp))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                CoverImage(
+                    album.coverUrl,
+                    Modifier.size((112 - 60 * collapse).dp).shadow(16.dp, RoundedCornerShape(XmlyRadius.CoverMedium),
+                        clip = false,
+                        ambientColor = XmlyColors.Accent.copy(alpha = 0.22f),
+                        spotColor = XmlyColors.Accent.copy(alpha = 0.28f)),
+                    corner = XmlyRadius.CoverMedium,
+                )
+                Spacer(Modifier.width((18 - 6 * collapse).dp))
+                Column(Modifier.weight(1f)) {
+                    Text(album.title, style = XmlyType.Title,
+                        color = XmlyColors.TextPrimary, maxLines = if (collapse > 0.6f) 1 else 2, overflow = TextOverflow.Ellipsis)
+                    album.anchorName?.let {
+                        Spacer(Modifier.height(5.dp))
+                        Text(it, style = XmlyType.BodyRegular, color = XmlyColors.TextSecondary,
+                            maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                    if (collapse < 1f) {
+                    Spacer(Modifier.height((10 * (1 - collapse)).dp))
+                    Row(
+                        Modifier.height((30 * (1 - collapse)).dp)
+                            .graphicsLayer { alpha = 1 - collapse }
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        if (album.playCount > 0) MetaChip("${formatCount(album.playCount)} 播放")
+                        if (album.trackCount > 0) MetaChip("${album.trackCount} 集")
+                        if (album.isPaid) MetaChip("付费", accent = true)
+                    }
+                    }
+                }
+            }
+            if (collapse < 1f) album.intro?.takeIf { it.isNotBlank() }?.let {
+                Spacer(Modifier.height((16 * (1 - collapse)).dp))
+                Text(it, style = XmlyType.BodyRegular.copy(fontSize = 14.sp),
+                    color = XmlyColors.TextSecondary,
+                    maxLines = 3, overflow = TextOverflow.Ellipsis, lineHeight = 21.sp,
+                    modifier = Modifier.heightIn(max = (63 * (1 - collapse)).dp)
+                        .graphicsLayer { alpha = 1 - collapse })
+            }
         }
         Spacer(Modifier.height((18 - 8 * collapse).dp))
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            // 播放全部：橙色渐变 + 彩色柔影
-            Row(
-                modifier = Modifier
-                    .graphicsLayer { alpha = if (tracks.isEmpty()) 0.45f else 1f }
-                    .shadow(14.dp, CircleShape, clip = false,
-                        ambientColor = XmlyColors.Accent.copy(alpha = 0.30f),
-                        spotColor = XmlyColors.Accent.copy(alpha = 0.36f))
-                    .clip(CircleShape)
-                    .background(Brush.horizontalGradient(
-                        listOf(Color(0xFFF97B4A), XmlyColors.AccentDeep)))
-                    .pressClickable(scale = 0.95f) { if (tracks.isNotEmpty()) onPlayTrack(0) }
-                    .padding(horizontal = 22.dp, vertical = 12.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                PlayPauseGlyph(playing = false, color = Color.White, size = 16.dp)
-                Spacer(Modifier.width(8.dp))
-                Text("播放全部", color = Color.White, style = XmlyType.BodyRegular,
-                    fontWeight = FontWeight.SemiBold)
-            }
-            Spacer(Modifier.weight(1f))
-            if (onBatchDownload != null && tracks.isNotEmpty()) {
-                GlassPill(if (batchDownloadBusy) "缓存中…" else "批量缓存") {
-                    if (!batchDownloadBusy) onBatchDownload()
+        if (tracks.isNotEmpty()) {
+            Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                verticalAlignment = Alignment.CenterVertically) {
+                Row(Modifier.clip(CircleShape).background(XmlyColors.Accent)
+                    .pressClickable(0.96f) { onPlayTrack(0) }
+                    .padding(horizontal = 14.dp, vertical = 11.dp),
+                    verticalAlignment = Alignment.CenterVertically) {
+                    PlayPauseGlyph(false, Color.White, 15.dp)
+                    Spacer(Modifier.width(6.dp))
+                    Text("播放全部", style = XmlyType.BodyRegular, color = Color.White, fontWeight = FontWeight.SemiBold)
                 }
                 Spacer(Modifier.width(8.dp))
+                TextAction("选集") { picker = EpisodeMode.Jump }
+                TextAction(if (reversed) "倒序" else "正序") {
+                    reversed = !reversed
+                    trackListState.requestScrollToItem(0)
+                }
+                if (current >= 0) TextAction("定位", accent = true) { locate(current) }
             }
-            if (onOpenComments != null) GlassPill("评论") { onOpenComments() }
-        }
-        Spacer(Modifier.height(18.dp))
-        Row(verticalAlignment = Alignment.Bottom) {
-            Text("节目", style = XmlyType.Section, color = XmlyColors.TextPrimary)
-            if (tracks.isNotEmpty()) {
-                Spacer(Modifier.width(8.dp))
-                Text("${tracks.size} 集 · 批量缓存只缓存有权听的集", style = XmlyType.Caption, color = XmlyColors.TextTertiary)
-            }
+            Spacer(Modifier.height(8.dp))
+            Text(if (canLoadMore) "已加载 ${tracks.size} 集" else "共 ${tracks.size} 集",
+                style = XmlyType.Meta, color = XmlyColors.TextSecondary)
         }
         // 空/错状态不挂满高空白卡：曲目为空时只显示一张紧凑状态卡
         // （加载中/失败原因 + 重试入口），有曲目时错误信息在列表上方
@@ -870,20 +821,27 @@ fun AlbumScreen(
                 .border(0.5.dp, XmlyColors.CardBorder, RoundedCornerShape(XmlyRadius.Card))
                 .padding(vertical = 6.dp),
         ) {
-            itemsIndexed(tracks) { index, track ->
+            items(tracks.size, key = { tracks[episodeIndex(it, tracks.size, reversed)].id }) { row ->
+                val index = episodeIndex(row, tracks.size, reversed)
+                val track = tracks[index]
                 val active = track.id == currentTrackId
+                val located = track.id == locatedId
                 val rowBg by animateColorAsState(
-                    targetValue = if (active) XmlyColors.AccentSoft else Color.Transparent,
+                    targetValue = when {
+                        located -> XmlyColors.Accent.copy(alpha = 0.22f)
+                        active -> XmlyColors.AccentSoft
+                        else -> Color.Transparent
+                    },
                     animationSpec = XmlyMotion.fadeInSpec(260), label = "trackActiveBg",
                 )
-                Column(Modifier.entrance(index, key = track.id)) {
+                Column {
                     Row(
                         modifier = Modifier.fillMaxWidth()
                             .padding(horizontal = 8.dp)
                             .clip(RoundedCornerShape(16.dp))
                             .background(rowBg)
                             .pressClickable(scale = 0.99f) { onPlayTrack(index) }
-                            .padding(horizontal = 12.dp, vertical = 11.dp),
+                            .padding(start = 10.dp, end = 4.dp, top = 10.dp, bottom = 10.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Box(Modifier.width(34.dp), contentAlignment = Alignment.CenterStart) {
@@ -906,50 +864,42 @@ fun AlbumScreen(
                             Spacer(Modifier.height(2.dp))
                             Text(
                                 listOfNotNull(
+                                    if (active) (if (isPlaying) "播放中" else "已暂停") else null,
                                     formatDuration(track.durationSec),
                                     if (track.playCount > 0) "${formatCount(track.playCount)} 播放" else null,
                                     if (track.isPaid) "付费" else null,
                                 ).joinToString(" · "),
-                                style = XmlyType.Caption, color = XmlyColors.TextTertiary,
+                                style = XmlyType.Caption, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                                color = if (active) XmlyColors.AccentDeep else XmlyColors.TextSecondary,
                             )
                         }
                         if (onAddToPlaylist != null) {
-                            Spacer(Modifier.width(8.dp))
-                            Box(
-                                Modifier.size(32.dp).clip(CircleShape)
-                                    .background(XmlyColors.ChipBg)
-                                    .pressClickable(scale = 0.90f) { onAddToPlaylist(track) },
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                Text("＋", style = XmlyType.BodyRegular,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = XmlyColors.TextSecondary)
+                            Box(Modifier.size(44.dp).clip(CircleShape).pressClickable { onAddToPlaylist(track) },
+                                contentAlignment = Alignment.Center) {
+                                Icon(MiuixIcons.Regular.AddCircle, "加入播放列表", Modifier.size(21.dp),
+                                    tint = XmlyColors.TextSecondary)
                             }
                         }
                         if (onToggleDownload != null) {
-                            Spacer(Modifier.width(8.dp))
                             val cached = track.id in cachedIds
                             val prog = downloadProgress[track.id]
-                            Box(
-                                Modifier.clip(CircleShape)
-                                    .background(if (cached) XmlyColors.AccentSoft else XmlyColors.ChipBg)
-                                    .pressClickable(scale = 0.92f) { onToggleDownload(track) }
-                                    .padding(horizontal = 11.dp, vertical = 6.dp)
-                            ) {
-                                Text(
-                                    when {
-                                        prog != null && prog >= 0f -> "${(prog * 100).toInt()}%"
-                                        prog != null -> "缓存中"
-                                        cached -> "已缓存"
-                                        else -> "缓存"
-                                    },
-                                    style = XmlyType.Caption, fontWeight = FontWeight.SemiBold,
-                                    color = if (cached) XmlyColors.AccentDeep else XmlyColors.TextSecondary,
-                                )
+                            Box(Modifier.heightIn(min = 44.dp).widthIn(min = 44.dp).clip(CircleShape)
+                                .pressClickable { onToggleDownload(track) },
+                                contentAlignment = Alignment.Center) {
+                                if (prog == null && !cached) {
+                                    Icon(MiuixIcons.Regular.Download, "缓存本集", Modifier.size(21.dp),
+                                        tint = XmlyColors.TextSecondary)
+                                } else {
+                                    Text(when {
+                                        prog == null -> "已缓存"
+                                        prog < 0f -> "排队中"
+                                        else -> "${(prog * 100).toInt()}%"
+                                    }, style = XmlyType.Caption, color = XmlyColors.AccentDeep)
+                                }
                             }
                         }
                     }
-                    if (index < tracks.lastIndex && !active) {
+                    if (row < tracks.lastIndex && !active) {
                         Box(
                             Modifier.fillMaxWidth()
                                 .padding(start = 54.dp, end = 20.dp)
@@ -992,394 +942,253 @@ fun PlayerScreen(
     skipOutroSec: Int = 0,
     onSkipOutroSec: ((Int) -> Unit)? = null,
     skipInitiallyExpanded: Boolean = false,
+    downloads: com.lin.xmly.data.DownloadStore? = null,
+    resolveReadingUrl: (suspend (com.lin.xmly.api.Track) -> String)? = null,
 ) {
     val track = player.currentTrack
-    // 展开/编辑态按专辑记：切到别的书自动收起，不把上一本的编辑态带过去
-    var skipExpanded by remember(track?.albumId) { mutableStateOf(skipInitiallyExpanded) }
-    var editingSkip by remember(track?.albumId) { mutableStateOf<String?>(null) }
-    Box(Modifier.fillMaxSize()) {
-        // 封面真模糊背景：放大 + 强模糊 + 饱和保留，上面压一层向底色过渡的渐变
-        CoverImage(
-            player.currentCoverUrl,
-            Modifier.fillMaxSize().blur(80.dp),
-            corner = 0.dp,
-            placeholderIconSize = 0.dp,
-        )
-        Box(
-            Modifier.fillMaxSize().background(
-                Brush.verticalGradient(
-                    0f to XmlyColors.Bg.copy(alpha = 0.18f),
-                    0.45f to XmlyColors.Bg.copy(alpha = 0.38f),
-                    1f to XmlyColors.Bg.copy(alpha = 0.94f),
-                )
-            )
-        )
-        Column(
-            modifier = Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding()
-                .imePadding()
-                .verticalScroll(rememberScrollState())
-                .padding(horizontal = 28.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-        ) {
-            Spacer(Modifier.height(8.dp))
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                GlassCircleButton(onClick = onBack) {
-                    Icon(
-                        imageVector = MiuixIcons.Regular.ExpandMore,
-                        contentDescription = "收起",
-                        tint = XmlyColors.TextPrimary,
-                        modifier = Modifier.size(22.dp),
-                    )
-                }
-                Spacer(Modifier.weight(1f))
-                // 专辑名玻璃药丸（无专辑名不显示空药丸）
-                if (player.currentAlbumTitle.isNotBlank()) Box(
-                    // 长专辑名封顶宽度省略，不把返回钮/右侧留白挤没
-                    modifier = Modifier.widthIn(max = 190.dp).clip(CircleShape)
-                        .background(XmlyColors.GlassFallback)
-                        .border(0.8.dp, XmlyColors.GlassBorder, CircleShape)
-                        .padding(horizontal = 16.dp, vertical = 8.dp)
-                ) {
-                    Text(player.currentAlbumTitle, style = XmlyType.Meta,
-                        fontWeight = FontWeight.Medium, color = XmlyColors.TextSecondary,
-                        maxLines = 1, overflow = TextOverflow.Ellipsis)
-                }
-                Spacer(Modifier.weight(1f))
-                Spacer(Modifier.width(40.dp))
-            }
-            Spacer(Modifier.height(20.dp))
-            val coverScale by animateFloatAsState(
-                targetValue = if (player.playWhenReady) 1f else 0.94f,
-                animationSpec = XmlyMotion.playerExpand(), label = "playerCoverScale",
-            )
-            Box(
-                Modifier.size(252.dp).graphicsLayer {
-                    scaleX = coverScale; scaleY = coverScale
-                },
-            ) {
-                CoverImage(
-                    player.currentCoverUrl,
-                    Modifier.fillMaxSize().shadow(
-                        32.dp, RoundedCornerShape(XmlyRadius.CoverLarge),
-                        clip = false,
-                        ambientColor = XmlyColors.Accent.copy(alpha = 0.30f),
-                        spotColor = XmlyColors.Accent.copy(alpha = 0.38f),
-                    ),
-                    corner = XmlyRadius.CoverLarge,
-                )
-            }
-            Spacer(Modifier.height(22.dp))
-            Text(track?.title ?: "未在播放", style = XmlyType.Title,
-                color = XmlyColors.TextPrimary, maxLines = 2, overflow = TextOverflow.Ellipsis,
-                textAlign = TextAlign.Center)
-            Spacer(Modifier.height(7.dp))
-            Text(player.currentAlbumTitle, style = XmlyType.BodyRegular,
-                color = XmlyColors.TextSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            // 加载/失败状态必须看得见：旧版失败时只有 --:--，不知道发生了什么
-            when {
-                player.errorMessage != null -> {
-                    Spacer(Modifier.height(12.dp))
-                    Box(
-                        modifier = Modifier.clip(CircleShape)
-                            .background(XmlyColors.AccentSoft)
-                            .pressClickable(scale = 0.96f) { player.retry() }
-                            .padding(horizontal = 18.dp, vertical = 10.dp)
-                    ) {
-                        Text("${player.errorMessage} · 点这里重试",
-                            style = XmlyType.Meta, fontWeight = FontWeight.Medium,
-                            color = XmlyColors.AccentDeep, textAlign = TextAlign.Center)
-                    }
-                    Spacer(Modifier.height(14.dp))
-                }
-                player.isLoading -> {
-                    Spacer(Modifier.height(12.dp))
-                    Text("正在加载…", style = XmlyType.Meta, color = XmlyColors.TextSecondary)
-                    Spacer(Modifier.height(14.dp))
-                }
-                else -> Spacer(Modifier.height(26.dp))
-            }
-            // 声波形进度单独成组合：positionMs 每秒变化只重组进度区，
-            // 不拖全屏 80dp 模糊封面背景和整页每秒重画（性能审计）。
-            PlayerProgressSection(player)
-            Spacer(Modifier.height(20.dp))
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(38.dp),
-            ) {
-                Box(
-                    Modifier.size(56.dp)
-                        .graphicsLayer {
-                            alpha = if (
-                                player.hasPrev || player.queueContextLoading ||
-                                player.currentTrack != null
-                            ) 1f else 0.28f
-                        }
-                        .pressClickable(scale = 0.90f) { player.playPrev() },
-                    contentAlignment = Alignment.Center,
-                ) { SkipGlyph(next = false, color = XmlyColors.TextPrimary, size = 32.dp) }
-                Box(
-                    modifier = Modifier.size(78.dp)
-                        .shadow(20.dp, CircleShape, clip = false,
-                            ambientColor = XmlyColors.Shadow.copy(alpha = 0.28f),
-                            spotColor = XmlyColors.Shadow.copy(alpha = 0.34f))
-                        .clip(CircleShape)
-                        .background(XmlyColors.InverseBg)
-                        .pressClickable(scale = 0.94f) { player.toggle() },
-                    contentAlignment = Alignment.Center,
-                ) {
-                    PlayPauseGlyph(playing = player.playWhenReady, color = XmlyColors.InverseFg, size = 30.dp)
-                }
-                Box(
-                    Modifier.size(56.dp)
-                        .graphicsLayer {
-                            alpha = if (
-                                player.hasNext || player.queueContextLoading || player.queueHasMore
-                            ) 1f else 0.28f
-                        }
-                        .pressClickable(scale = 0.90f) { player.playNext() },
-                    contentAlignment = Alignment.Center,
-                ) { SkipGlyph(next = true, color = XmlyColors.TextPrimary, size = 32.dp) }
-            }
-            Spacer(Modifier.height(16.dp))
-            // 底部功能区：一块玻璃面板等分格，不再两排药丸横滑挤堆。
-            // 上行播放设置（值+名），下行内容动作（图标+名）；格子等宽对齐，
-            // 窄屏也不溢出、不裁切。面板 24 − 内边距 6 = 格子 18，同心圆角；
-            // 面板总高与旧两排药丸相当，整页高度不涨。
+    val canRead = track != null && downloads != null && resolveReadingUrl != null
+    val modes = rememberPagerState { if (canRead) 2 else 1 }
+    val scope = rememberCoroutineScope()
+    var reading by remember { mutableStateOf(false) }
+    LaunchedEffect(canRead) { if (!canRead) reading = false }
+    var panel by remember(track?.albumId) {
+        mutableStateOf<ToolPanel?>(if (skipInitiallyExpanded) ToolPanel.More else null)
+    }
+    var editingSkip by remember(panel, track?.albumId) { mutableStateOf<String?>(null) }
+    val sizes = rememberTranscriptSizes()
+    var artwork by remember(player.currentCoverUrl) { mutableStateOf<android.graphics.Bitmap?>(null) }
+    var screen by remember { mutableStateOf(IntSize.Zero) }
+    val base = XmlyColors.Bg
+    val backdrop = remember(artwork, screen, base) { PlayerBackdrop(artwork, screen, base) }
+    val coverPage: @Composable () -> Unit = {
+        BoxWithConstraints(Modifier.fillMaxSize()) {
+            val compactCover = maxHeight < 350.dp
+            val reserve = if (compactCover) 170.dp else 204.dp
+            val side = minOf(264.dp, (maxWidth - 64.dp).coerceAtLeast(0.dp),
+                (maxHeight - reserve).coerceAtLeast(84.dp))
+            val titleWidth = (maxWidth - 154.dp).coerceIn(0.dp, 190.dp)
             Column(
-                Modifier.fillMaxWidth()
-                    .shadow(16.dp, RoundedCornerShape(24.dp), clip = false,
-                        ambientColor = XmlyColors.Shadow.copy(alpha = 0.10f),
-                        spotColor = XmlyColors.Shadow.copy(alpha = 0.14f))
-                    .clip(RoundedCornerShape(24.dp))
-                    .background(XmlyColors.GlassFallback)
-                    .border(0.8.dp, XmlyColors.GlassBorder, RoundedCornerShape(24.dp))
-                    .padding(6.dp),
+                modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState())
+                    .heightIn(min = maxHeight).padding(horizontal = 24.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
             ) {
-                Row(Modifier.fillMaxWidth()) {
-                    PlayerValueCell(Modifier.weight(1f), "−15s", "快退") {
-                        player.seekBy(-15_000)
-                    }
-                    PlayerValueCell(Modifier.weight(1f), "+15s", "快进") {
-                        player.seekBy(15_000)
-                    }
-                    PlayerValueCell(
-                        Modifier.weight(1f), "${player.speed}×", "倍速",
-                        active = player.speed != 1.0f,
-                    ) { player.cycleSpeed() }
-                    SleepTimerCell(Modifier.weight(1f), player)
-                }
-                if (onOpenComments != null || onToggleCacheCurrent != null ||
-                    onOpenAlbum != null || onAddCurrentToPlaylist != null
-                ) {
-                    Box(
-                        Modifier.fillMaxWidth()
-                            .padding(horizontal = 12.dp)
-                            .height(0.8.dp)
-                            .background(XmlyColors.Divider)
-                    )
-                    Row(Modifier.fillMaxWidth()) {
-                        if (onOpenAlbum != null) PlayerIconCell(
-                            Modifier.weight(1f),
-                            MiuixIcons.Regular.Playlist, "节目列表",
-                        ) { onOpenAlbum() }
-                        if (onAddCurrentToPlaylist != null) PlayerIconCell(
-                            Modifier.weight(1f),
-                            MiuixIcons.Regular.AddCircle, "加入列表",
-                        ) { onAddCurrentToPlaylist() }
-                        if (onOpenComments != null) PlayerIconCell(
-                            Modifier.weight(1f),
-                            MiuixIcons.Regular.Messages, "评论",
-                        ) { onOpenComments() }
-                        if (onToggleCacheCurrent != null) PlayerIconCell(
-                            Modifier.weight(1f),
-                            MiuixIcons.Regular.Download,
-                            when {
-                                currentDownloadProgress != null &&
-                                    currentDownloadProgress >= 0f ->
-                                    "缓存 ${(currentDownloadProgress * 100).toInt()}%"
-                                currentDownloadProgress != null -> "缓存中"
-                                currentCached -> "删除缓存"
-                                else -> "离线缓存"
-                            },
-                            active = currentCached || currentDownloadProgress != null,
-                        ) { onToggleCacheCurrent() }
-                    }
-                }
-                // 跳过片头片尾（每本专辑独立，2026-12-29 lin 要求放播放页）：
-                // 面板第三行常驻显示这本书当前值，点开填秒数，只对这本书生效。
-                // 封面/间距已收紧腾出这一行，首屏不用划就能看到入口。
-                if (onSkipIntroSec != null || onSkipOutroSec != null) {
-                    Box(
-                        Modifier.fillMaxWidth()
-                            .padding(horizontal = 12.dp)
-                            .height(0.8.dp)
-                            .background(XmlyColors.Divider)
-                    )
-                    Row(
-                        Modifier.fillMaxWidth()
-                            .clip(RoundedCornerShape(18.dp))
-                            .pressClickable(scale = 0.99f) {
-                                skipExpanded = !skipExpanded
-                                if (!skipExpanded) editingSkip = null
+                Spacer(Modifier.height(8.dp))
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    GlassCircleButton(onClick = onBack) {
+                        val ink = XmlyColors.TextPrimary
+                        Canvas(Modifier.size(22.dp).semantics { contentDescription = "收起" }) {
+                            val mid = Offset(center.x, size.height * 0.66f)
+                            for (x in listOf(0.14f, 0.86f)) {
+                                drawLine(ink, Offset(size.width * x, size.height * 0.34f), mid,
+                                    2.2.dp.toPx(), cap = androidx.compose.ui.graphics.StrokeCap.Round)
                             }
-                            .padding(horizontal = 14.dp, vertical = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
+                        }
+                    }
+                    Spacer(Modifier.weight(1f))
+                    // 专辑名玻璃药丸（无专辑名不显示空药丸）
+                    if (player.currentAlbumTitle.isNotBlank()) Box(
+                        // 长专辑名封顶宽度省略，不把返回钮/右侧留白挤没
+                        modifier = Modifier.widthIn(max = titleWidth).clip(CircleShape)
+                            .background(XmlyColors.GlassFallback)
+                            .border(0.8.dp, XmlyColors.GlassBorder, CircleShape)
+                            .padding(horizontal = 16.dp, vertical = 8.dp)
                     ) {
-                        Column(Modifier.weight(1f)) {
-                            Text("跳过片头片尾", style = XmlyType.BodyRegular,
-                                fontWeight = FontWeight.Medium,
-                                color = XmlyColors.TextPrimary)
-                            Spacer(Modifier.height(2.dp))
-                            Text(
-                                "这本书：片头" +
-                                    (if (skipIntroSec > 0) "${skipIntroSec}秒" else "关") +
-                                    " · 片尾" +
-                                    (if (skipOutroSec > 0) "${skipOutroSec}秒" else "关"),
-                                style = XmlyType.Meta, color = XmlyColors.TextSecondary,
-                                maxLines = 1, overflow = TextOverflow.Ellipsis,
+                        Text(player.currentAlbumTitle, style = XmlyType.Meta,
+                            fontWeight = FontWeight.Medium, color = XmlyColors.TextSecondary,
+                            maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                    Spacer(Modifier.weight(1f))
+                    GlassCircleButton(onClick = { panel = ToolPanel.More }) {
+                        Icon(MiuixIcons.Regular.More, "更多", Modifier.size(23.dp), tint = XmlyColors.TextPrimary)
+                    }
+                }
+                Spacer(Modifier.weight(0.65f))
+                Spacer(Modifier.height(if (compactCover) 10.dp else 20.dp))
+                val coverScale by animateFloatAsState(
+                    targetValue = if (player.playWhenReady) 1f else 0.94f,
+                    animationSpec = XmlyMotion.playerExpand(), label = "playerCoverScale",
+                )
+                Box(
+                    Modifier.size(side).graphicsLayer {
+                        scaleX = coverScale; scaleY = coverScale
+                    },
+                ) {
+                    CoverImage(
+                        player.currentCoverUrl,
+                        Modifier.fillMaxSize().shadow(
+                            32.dp, RoundedCornerShape(XmlyRadius.CoverLarge),
+                            clip = false,
+                            ambientColor = XmlyColors.Accent.copy(alpha = 0.30f),
+                            spotColor = XmlyColors.Accent.copy(alpha = 0.38f),
+                        ),
+                        corner = XmlyRadius.CoverLarge,
+                    )
+                }
+                Spacer(Modifier.height(if (compactCover) 12.dp else 26.dp))
+                var titleY by remember { mutableStateOf(0.5f) }
+                val titleInk = backdrop.ink(titleY)
+                Text(track?.title ?: "未在播放", style = if (compactCover) XmlyType.Body else XmlyType.Title,
+                    modifier = Modifier.onGloballyPositioned {
+                        titleY = (it.positionInRoot().y + it.size.height / 2f) / screen.height.coerceAtLeast(1)
+                    },
+                    color = titleInk, maxLines = 2, overflow = TextOverflow.Ellipsis,
+                    textAlign = TextAlign.Center)
+                Spacer(Modifier.height(7.dp))
+                Text(player.currentAlbumTitle, style = XmlyType.BodyRegular,
+                    color = titleInk.copy(alpha = 0.85f), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                // 加载/失败状态必须看得见：旧版失败时只有 --:--，不知道发生了什么
+                when {
+                    player.errorMessage != null -> {
+                        Spacer(Modifier.height(12.dp))
+                        Box(
+                            modifier = Modifier.clip(CircleShape)
+                                .background(XmlyColors.AccentSoft)
+                                .pressClickable(scale = 0.96f) { player.retry() }
+                                .padding(horizontal = 18.dp, vertical = 10.dp)
+                        ) {
+                            Text("${player.errorMessage} · 点这里重试",
+                                style = XmlyType.Meta, fontWeight = FontWeight.Medium,
+                                color = XmlyColors.AccentDeep, textAlign = TextAlign.Center)
+                        }
+                        Spacer(Modifier.height(14.dp))
+                    }
+                    player.isLoading -> {
+                        Spacer(Modifier.height(12.dp))
+                        Text("正在加载…", style = XmlyType.Meta, color = XmlyColors.TextSecondary)
+                        Spacer(Modifier.height(14.dp))
+                    }
+                    else -> Spacer(Modifier.height(8.dp))
+                }
+                Spacer(Modifier.weight(0.65f))
+            }
+        }
+    }
+    Box(Modifier.fillMaxSize().onSizeChanged { screen = it }) {
+        CoverImage(
+            player.currentCoverUrl, Modifier.fillMaxSize().blur(80.dp),
+            corner = 0.dp, placeholderIconSize = 0.dp, onBitmap = { artwork = it },
+        )
+        Box(Modifier.fillMaxSize().background(playerGradient(base)))
+        // 仅上半屏参与翻页，拖动进度条时不会触发封面与跟读页切换。
+        BoxWithConstraints(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding().imePadding()) {
+            val playerMargin = if (maxWidth < 360.dp) 16.dp else 24.dp
+            val minHeight = if (reading) 480.dp else 520.dp
+            val fit = if (maxHeight < minHeight) Modifier.verticalScroll(rememberScrollState()).height(minHeight)
+                else Modifier.fillMaxHeight()
+            Column(Modifier.fillMaxWidth().then(fit)) {
+                HorizontalPager(
+                    state = modes, modifier = Modifier.fillMaxWidth().weight(1f),
+                    userScrollEnabled = canRead && !reading,
+                ) { page ->
+                    Box(Modifier.fillMaxSize().graphicsLayer {
+                        val distance = kotlin.math.abs(modes.currentPage - page + modes.currentPageOffsetFraction)
+                            .coerceIn(0f, 1f)
+                        alpha = 1f - 0.36f * distance
+                        scaleX = 1f - 0.035f * distance
+                        scaleY = scaleX
+                    }) {
+                        if (page == 0) {
+                            coverPage()
+                        } else if (track != null && downloads != null && resolveReadingUrl != null) {
+                            TranscriptReader(
+                                player, track, downloads, resolveReadingUrl, reading,
+                                active = modes.settledPage == 1,
+                                onFull = { reading = true },
+                                back = {
+                                    if (reading) reading = false
+                                    else scope.launch { modes.animateScrollToPage(0) }
+                                },
+                                onAlbum = onOpenAlbum, backdrop = backdrop,
+                                sizes = sizes, onPanel = { panel = it },
                             )
                         }
-                        Spacer(Modifier.width(12.dp))
-                        Box(
-                            Modifier.clip(CircleShape).background(XmlyColors.ChipBg)
-                                .padding(horizontal = 12.dp, vertical = 6.dp)
-                        ) {
-                            Text(if (skipExpanded) "收起" else "设置",
-                                style = XmlyType.Caption, fontWeight = FontWeight.SemiBold,
-                                color = XmlyColors.TextSecondary)
-                        }
                     }
-                    if (skipExpanded) {
-                        Box(
-                            Modifier.fillMaxWidth()
-                                .padding(horizontal = 12.dp)
-                                .height(0.8.dp)
-                                .background(XmlyColors.Divider)
-                        )
-                        SkipSecondsRow(
-                            title = "跳过片头",
-                            subtitle = "新集起播自动跳过开头，秒数自己填",
-                            seconds = skipIntroSec,
-                            editing = editingSkip == "intro",
-                            onToggleEdit = {
-                                editingSkip = if (editingSkip == "intro") null else "intro"
-                            },
-                            onSave = { onSkipIntroSec?.invoke(it); editingSkip = null },
-                        )
-                        Box(
-                            Modifier.fillMaxWidth()
-                                .padding(horizontal = 12.dp)
-                                .height(0.8.dp)
-                                .background(XmlyColors.Divider)
-                        )
-                        SkipSecondsRow(
-                            title = "跳过片尾",
-                            subtitle = "剩余进入片尾自动下一集，秒数自己填",
-                            seconds = skipOutroSec,
-                            editing = editingSkip == "outro",
-                            onToggleEdit = {
-                                editingSkip = if (editingSkip == "outro") null else "outro"
-                            },
-                            onSave = { onSkipOutroSec?.invoke(it); editingSkip = null },
-                        )
+                }
+                if (!reading) {
+                    Column(Modifier.fillMaxWidth().padding(horizontal = playerMargin)) {
+                        if (canRead) {
+                            PageIndicator(modes) { page -> scope.launch { modes.animateScrollToPage(page) } }
+                        }
+                        key(track?.id) { PlayerProgressSection(player, backdrop) }
+                        Spacer(Modifier.height(8.dp))
+                        TransportKeys(player)
+                        Spacer(Modifier.height(8.dp))
+                        PlayerShortcuts(player, onOpenAlbum, onOpenComments)
+                        Spacer(Modifier.height(8.dp))
                     }
                 }
             }
-            Spacer(Modifier.height(28.dp))
+        }
+        var shown by remember { mutableStateOf(ToolPanel.More) }
+        LaunchedEffect(panel) { panel?.let { shown = it } }
+        val displayedPanel = panel ?: shown
+        PlayerSheet(displayedPanel, visible = panel != null, onDismiss = { panel = null }) {
+            if (displayedPanel == ToolPanel.Font) {
+                TranscriptSizeRows(sizes)
+                downloads?.let { ReadingStyle(it.transcripts.options) }
+            } else {
+                if (onToggleCacheCurrent != null) {
+                    val cacheLabel = when {
+                        currentCached -> "删除本集缓存"
+                        currentDownloadProgress == null -> "缓存本集"
+                        currentDownloadProgress < 0f -> "取消缓存"
+                        else -> "取消缓存  ${(currentDownloadProgress * 100).toInt()}%"
+                    }
+                    SheetAction(MiuixIcons.Regular.Download, cacheLabel) {
+                        panel = null
+                        onToggleCacheCurrent()
+                    }
+                }
+                if (onAddCurrentToPlaylist != null) {
+                    SheetAction(MiuixIcons.Regular.AddCircle, "加入播放列表") {
+                        panel = null
+                        onAddCurrentToPlaylist()
+                    }
+                }
+                if (onSkipIntroSec != null) SkipSecondsRow(
+                    "跳过片头", "仅对此专辑生效", skipIntroSec, editingSkip == "intro",
+                    { editingSkip = if (editingSkip == "intro") null else "intro" },
+                    { onSkipIntroSec(it); editingSkip = null },
+                )
+                if (onSkipOutroSec != null) SkipSecondsRow(
+                    "跳过片尾", "仅对此专辑生效", skipOutroSec, editingSkip == "outro",
+                    { editingSkip = if (editingSkip == "outro") null else "outro" },
+                    { onSkipOutroSec(it); editingSkip = null },
+                )
+                if (canRead) SheetAction(MiuixIcons.Regular.MoreCircle, "文稿字号") {
+                    panel = ToolPanel.Font
+                }
+            }
         }
     }
 }
 
 @Composable
-private fun PlayerProgressSection(player: PlayerController) {
+internal fun PlayerProgressSection(player: PlayerController, backdrop: PlayerBackdrop) {
+    var progressY by remember { mutableStateOf(0.7f) }
+    val ink = backdrop.ink(progressY)
     val fraction = if (player.durationMs > 0) {
         (player.positionMs.toFloat() / player.durationMs).coerceIn(0f, 1f)
     } else 0f
-    WaveformProgress(fraction) { f ->
+    var preview by remember { mutableStateOf<Float?>(null) }
+    WaveformProgress(fraction, ink.copy(alpha = 0.35f), onPreview = { preview = it }) { f ->
         if (player.durationMs > 0) player.seekTo((player.durationMs * f).toLong())
     }
     Spacer(Modifier.height(6.dp))
-    Row(Modifier.fillMaxWidth()) {
-        Text(formatMs(player.positionMs), style = XmlyType.Caption,
-            color = XmlyColors.TextSecondary)
+    Row(Modifier.fillMaxWidth().onGloballyPositioned {
+        progressY = it.positionInRoot().y / backdrop.size.height.coerceAtLeast(1)
+    }) {
+        val time = preview?.let { (player.durationMs * it).toLong() } ?: player.positionMs
+        Text(formatMs(time), style = XmlyType.Caption, color = ink)
         Spacer(Modifier.weight(1f))
         Text(
             if (player.durationMs > 0) formatMs(player.durationMs) else "--:--",
-            style = XmlyType.Caption, color = XmlyColors.TextTertiary,
+            style = XmlyType.Caption, color = ink.copy(alpha = 0.85f),
         )
     }
 }
 
-@Composable
-private fun SleepTimerCell(modifier: Modifier, player: PlayerController) {
-    // 倒计时每秒变化只重组这一格，不拖播放页整页。
-    PlayerValueCell(
-        modifier,
-        if (player.sleepTimerMinutes > 0) formatMs(player.sleepRemainingMs) else "未设",
-        "定时",
-        active = player.sleepTimerMinutes > 0,
-    ) { player.cycleSleepTimer() }
-}
 
- /** 播放页功能面板上行格：大值 + 小名（如 1.0× / 倍速），生效时橙色。 */
-@Composable
-private fun PlayerValueCell(
-    modifier: Modifier,
-    value: String,
-    label: String,
-    active: Boolean = false,
-    onClick: () -> Unit,
-) {
-    Column(
-        modifier.height(48.dp)
-            .clip(RoundedCornerShape(18.dp))
-            .pressClickable(scale = 0.96f, onClick = onClick),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.Center,
-    ) {
-        Text(
-            value,
-            style = TextStyle(fontSize = 16.sp, fontWeight = FontWeight.SemiBold),
-            color = if (active) XmlyColors.Accent else XmlyColors.TextPrimary,
-            maxLines = 1,
-        )
-        Spacer(Modifier.height(2.dp))
-        Text(
-            label,
-            style = TextStyle(fontSize = 11.sp),
-            color = XmlyColors.TextSecondary,
-            maxLines = 1,
-        )
-    }
-}
-
-/** 播放页功能面板下行格：图标 + 小名（如 节目列表），生效时橙色。 */
-@Composable
-private fun PlayerIconCell(
-    modifier: Modifier,
-    icon: ImageVector,
-    label: String,
-    active: Boolean = false,
-    onClick: () -> Unit,
-) {
-    val tint = if (active) XmlyColors.Accent else XmlyColors.TextPrimary
-    Column(
-        modifier.height(52.dp)
-            .clip(RoundedCornerShape(18.dp))
-            .pressClickable(scale = 0.96f, onClick = onClick),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.Center,
-    ) {
-        Icon(icon, contentDescription = label, tint = tint, modifier = Modifier.size(22.dp))
-        Spacer(Modifier.height(4.dp))
-        Text(
-            label,
-            style = TextStyle(fontSize = 11.5.sp, fontWeight = FontWeight.Medium),
-            color = if (active) XmlyColors.Accent else XmlyColors.TextSecondary,
-            maxLines = 1,
-        )
-    }
-}
 
 @Composable
 private fun GlassPill(text: String, onClick: () -> Unit) {
@@ -1415,18 +1224,10 @@ fun SubscriptionScreen(
         verticalArrangement = Arrangement.spacedBy(XmlySpace.Gap),
     ) {
         item {
-            Spacer(Modifier.height(14.dp))
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Column(Modifier.weight(1f)) {
-                    Text("订阅", style = XmlyType.Display, color = XmlyColors.TextPrimary)
-                    Spacer(Modifier.height(4.dp))
-                    Text(
-                        if (loggedIn) "已与喜马拉雅账号同步" else "登录后同步账号订阅",
-                        style = XmlyType.BodyRegular, color = XmlyColors.TextSecondary,
-                    )
-                }
+            PageHeader("订阅") {
                 if (loggedIn) GlassPill(if (loading) "同步中…" else "刷新同步") { if (!loading) onRefresh() }
             }
+            if (loggedIn) Text("已与喜马拉雅账号同步", style = XmlyType.Meta, color = XmlyColors.TextSecondary)
             message?.let {
                 Spacer(Modifier.height(12.dp))
                 Text(it, style = XmlyType.Meta, color = XmlyColors.Accent, lineHeight = 19.sp)
@@ -1438,7 +1239,7 @@ fun SubscriptionScreen(
                 EmptyCard("暂无订阅", "账号里订阅的专辑会显示在这里。", "重新同步", onRefresh)
             }
         }
-        itemsIndexed(albums) { index, album -> AlbumRow(album, entranceIndex = index) { onOpenAlbum(album) } }
+        itemsIndexed(albums) { _, album -> AlbumRow(album) { onOpenAlbum(album) } }
         item { Spacer(Modifier.height(bottomInset)) }
     }
 }
@@ -1454,7 +1255,7 @@ private fun EmptyCard(title: String, body: String, action: String, onClick: () -
         Spacer(Modifier.height(6.dp))
         Text(body, style = XmlyType.BodyRegular, color = XmlyColors.TextSecondary, lineHeight = 21.sp)
         Spacer(Modifier.height(14.dp))
-        GlassPill(action, onClick)
+        PrimaryPill(action, onClick)
     }
 }
 
@@ -1492,6 +1293,7 @@ fun MineScreen(
     onDeleteCached: ((CachedTrack) -> Unit)? = null,
     onClearDownloads: (() -> Unit)? = null,
     onOpenSettings: (() -> Unit)? = null,
+    keepText: Boolean = true,
     onOpenSubscriptions: (() -> Unit)? = null,
     onSearchAnchor: ((Anchor) -> Unit)? = null,
     playlists: List<Playlist> = emptyList(),
@@ -1499,6 +1301,13 @@ fun MineScreen(
     onCreatePlaylist: ((String) -> Unit)? = null,
     bottomInset: androidx.compose.ui.unit.Dp = 190.dp,
 ) {
+    var section by rememberSaveable { mutableStateOf(LibraryTab.History) }
+    var showLogin by remember(loggedIn) { mutableStateOf(false) }
+    var showCookie by remember(loggedIn) { mutableStateOf(cookieDraft.isNotEmpty()) }
+    var deleteItem by remember { mutableStateOf<CachedTrack?>(null) }
+    var downloadLimit by rememberSaveable { mutableIntStateOf(20) }
+    val hasPlaylists = onOpenPlaylist != null && onCreatePlaylist != null
+    val activeSection = if (!hasPlaylists && section == LibraryTab.Playlists) LibraryTab.History else section
     var showAllHistory by remember { mutableStateOf(false) }
     var showAllFollowing by remember { mutableStateOf(false) }
     var showAllLiked by remember { mutableStateOf(false) }
@@ -1517,34 +1326,37 @@ fun MineScreen(
     LaunchedEffect(confirmLogout) {
         if (confirmLogout) { delay(4_000); confirmLogout = false }
     }
-    LaunchedEffect(confirmClearDownloads) {
-        if (confirmClearDownloads) { delay(4_000); confirmClearDownloads = false }
+    if (confirmClearDownloads && onClearDownloads != null) {
+        PreferenceDialog("清空离线缓存？", { confirmClearDownloads = false },
+            onConfirm = { confirmClearDownloads = false; onClearDownloads() }) {
+            Text(clearCacheMessage(keepText), Modifier.padding(20.dp), style = XmlyType.BodyRegular, color = XmlyColors.TextSecondary)
+        }
     }
-    LaunchedEffect(confirmClearHistory) {
-        if (confirmClearHistory) { delay(4_000); confirmClearHistory = false }
+    if (confirmClearHistory) {
+        PreferenceDialog("清空本机收听历史？", { confirmClearHistory = false },
+            onConfirm = { confirmClearHistory = false; onClearHistory() }) {
+            Text("未播放时还会清空播放队列，云端历史不受影响。", Modifier.padding(20.dp),
+                style = XmlyType.BodyRegular, color = XmlyColors.TextSecondary)
+        }
+    }
+    deleteItem?.let { item ->
+        PreferenceDialog("删除本集缓存？", { deleteItem = null }, onConfirm = {
+            deleteItem = null
+            onDeleteCached?.invoke(item)
+        }, confirmLabel = "删除") {
+            Text("将删除《${item.track.title}》的本机音频" + if (keepText) "，保留文稿。" else "和文稿。", Modifier.padding(20.dp),
+                style = XmlyType.BodyRegular, color = XmlyColors.TextSecondary)
+        }
     }
     Column(
         modifier = Modifier.fillMaxSize().statusBarsPadding()
             .padding(horizontal = XmlySpace.Page).imePadding()
             .verticalScroll(rememberScrollState()),
     ) {
-        Spacer(Modifier.height(14.dp))
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Text("我的", style = XmlyType.Display, color = XmlyColors.TextPrimary,
-                modifier = Modifier.weight(1f))
-            if (onOpenSettings != null) {
-                Box(
-                    Modifier.clip(CircleShape).background(XmlyColors.Card)
-                        .border(0.5.dp, XmlyColors.CardBorder, CircleShape)
-                        .pressClickable(scale = 0.94f, onClick = onOpenSettings)
-                        .padding(horizontal = 18.dp, vertical = 9.dp)
-                ) {
-                    Text("设置", style = XmlyType.BodyRegular, fontWeight = FontWeight.SemiBold,
-                        color = XmlyColors.TextPrimary)
-                }
-            }
+        PageHeader("我的") {
+            if (onOpenSettings != null) GlassPill("设置", onOpenSettings)
         }
-        Spacer(Modifier.height(20.dp))
+        Spacer(Modifier.height(8.dp))
 
         if (loggedIn) {
             VipAccountCard(
@@ -1610,61 +1422,70 @@ fun MineScreen(
                     Column(Modifier.weight(1f)) {
                         Text("未登录", style = XmlyType.Body, color = XmlyColors.TextPrimary)
                         Spacer(Modifier.height(3.dp))
-                        Text("扫码登录后同步订阅、喜欢和关注",
+                        Text("登录后同步订阅和历史",
                             style = XmlyType.Meta, color = XmlyColors.TextSecondary)
                     }
+                    TextAction(if (showLogin) "收起" else "登录", accent = true) {
+                        showLogin = !showLogin
+                        if (showLogin && qrExpired) onRefreshQr()
+                    }
                 }
-                Spacer(Modifier.height(20.dp))
-                Text("扫码登录", style = XmlyType.Body, color = XmlyColors.TextPrimary)
-                Spacer(Modifier.height(6.dp))
-                Text("用喜马拉雅 App 扫一扫确认。登录信息只保存在这台手机上。",
-                    style = XmlyType.BodyRegular, color = XmlyColors.TextSecondary, lineHeight = 21.sp)
-                Spacer(Modifier.height(16.dp))
-                Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
-                    if (qrImageBase64 != null) {
-                        QrImage(qrImageBase64, Modifier.size(168.dp))
+                if (showLogin) {
+                    Spacer(Modifier.height(10.dp))
+                    if (!showCookie) {
+                        Spacer(Modifier.height(6.dp))
+                        Text("用喜马拉雅 App 扫一扫确认。登录信息只保存在这台手机上。",
+                            style = XmlyType.BodyRegular, color = XmlyColors.TextSecondary, lineHeight = 21.sp)
+                        Spacer(Modifier.height(16.dp))
+                        Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                            if (qrImageBase64 != null) {
+                                QrImage(qrImageBase64, Modifier.size(168.dp))
+                            } else {
+                                Box(
+                                    Modifier.size(168.dp).clip(RoundedCornerShape(16.dp)).background(XmlyColors.Bg),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Text(
+                                        if (qrExpired) "二维码已过期" else "二维码生成中…",
+                                        style = XmlyType.Meta, color = XmlyColors.TextSecondary,
+                                    )
+                                }
+                            }
+                        }
+                        qrMessage?.let {
+                            Spacer(Modifier.height(12.dp))
+                            Text(it, style = XmlyType.Meta, color = XmlyColors.Accent,
+                                modifier = Modifier.fillMaxWidth(), textAlign = TextAlign.Center)
+                        }
+                        Spacer(Modifier.height(14.dp))
+                        Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                            GlassPill("刷新二维码", onRefreshQr)
+                        }
                     } else {
+                        Spacer(Modifier.height(10.dp))
                         Box(
-                            Modifier.size(168.dp).clip(RoundedCornerShape(16.dp)).background(XmlyColors.Bg),
-                            contentAlignment = Alignment.Center,
+                            modifier = Modifier.fillMaxWidth().height(76.dp)
+                                .clip(RoundedCornerShape(XmlyRadius.NestedInput)).background(XmlyColors.Bg)
+                                .border(0.5.dp, XmlyColors.CardBorder, RoundedCornerShape(XmlyRadius.NestedInput)).padding(14.dp)
                         ) {
-                            Text(
-                                if (qrExpired) "二维码已过期" else "二维码生成中…",
-                                style = XmlyType.Meta, color = XmlyColors.TextSecondary,
+                            if (cookieDraft.isEmpty()) {
+                                Text("粘贴 Cookie…", style = XmlyType.BodyRegular, color = XmlyColors.TextTertiary)
+                            }
+                            BasicTextField(
+                                value = cookieDraft,
+                                onValueChange = onCookieDraftChange,
+                                textStyle = TextStyle(fontSize = 13.sp, color = XmlyColors.TextPrimary),
+                                cursorBrush = SolidColor(XmlyColors.Accent),
+                                modifier = Modifier.fillMaxSize(),
                             )
                         }
+                        Spacer(Modifier.height(14.dp))
+                        PrimaryPill("验证并登录", onSaveCookie)
+                    }
+                    TextAction(if (showCookie) "改用扫码登录" else "使用网页 Cookie 登录") {
+                        showCookie = !showCookie
                     }
                 }
-                qrMessage?.let {
-                    Spacer(Modifier.height(12.dp))
-                    Text(it, style = XmlyType.Meta, color = XmlyColors.Accent,
-                        modifier = Modifier.fillMaxWidth(), textAlign = TextAlign.Center)
-                }
-                Spacer(Modifier.height(14.dp))
-                Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
-                    GlassPill("刷新二维码", onRefreshQr)
-                }
-                Spacer(Modifier.height(16.dp))
-                Text("备用：粘贴网页 Cookie", style = XmlyType.Body, color = XmlyColors.TextPrimary)
-                Spacer(Modifier.height(10.dp))
-                Box(
-                    modifier = Modifier.fillMaxWidth().height(76.dp)
-                        .clip(RoundedCornerShape(XmlyRadius.NestedInput)).background(XmlyColors.Bg)
-                        .border(0.5.dp, XmlyColors.CardBorder, RoundedCornerShape(XmlyRadius.NestedInput)).padding(14.dp)
-                ) {
-                    if (cookieDraft.isEmpty()) {
-                        Text("粘贴 Cookie…", style = XmlyType.BodyRegular, color = XmlyColors.TextTertiary)
-                    }
-                    BasicTextField(
-                        value = cookieDraft,
-                        onValueChange = onCookieDraftChange,
-                        textStyle = TextStyle(fontSize = 13.sp, color = XmlyColors.TextPrimary),
-                        cursorBrush = SolidColor(XmlyColors.Accent),
-                        modifier = Modifier.fillMaxSize(),
-                    )
-                }
-                Spacer(Modifier.height(14.dp))
-                PrimaryPill("验证并登录", onSaveCookie)
                 message?.let {
                     Spacer(Modifier.height(12.dp))
                     Text(it, style = XmlyType.Meta, color = XmlyColors.Accent, lineHeight = 19.sp)
@@ -1673,7 +1494,7 @@ fun MineScreen(
         }
 
         // 外观：跟随系统 / 浅色 / 深色
-        if (onThemeMode != null) {
+        if (onOpenSettings == null && onThemeMode != null) {
             Spacer(Modifier.height(24.dp))
             SectionTitle("外观", if (XmlyColors.dark) "当前深色" else "当前浅色")
             Spacer(Modifier.height(12.dp))
@@ -1702,364 +1523,361 @@ fun MineScreen(
             }
         }
 
-        // 播放列表：本机自建多列表，跨专辑连播（未登录也能用）
-        if (onOpenPlaylist != null && onCreatePlaylist != null) {
-            Spacer(Modifier.height(24.dp))
-            PlaylistSection(
-                playlists = playlists,
-                onOpen = onOpenPlaylist,
-                onCreate = onCreatePlaylist,
-            )
-        }
-
-        // 离线缓存：单集缓存列表，断网可播
-        Spacer(Modifier.height(24.dp))
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Column(Modifier.weight(1f)) {
-                Text("离线缓存", style = XmlyType.Section, color = XmlyColors.TextPrimary)
-                Spacer(Modifier.height(3.dp))
-                Text(
-                    if (downloads.isEmpty()) "在专辑页点「缓存」，节目就能断网听"
-                    else "${downloads.size} 集 · 共 ${formatBytes(downloadsTotalBytes)}",
-                    style = XmlyType.Caption, color = XmlyColors.TextTertiary,
-                )
-            }
-            if (downloads.isNotEmpty() && onClearDownloads != null) {
-                if (confirmClearDownloads) {
-                    GlassPill("取消") { confirmClearDownloads = false }
-                    Spacer(Modifier.width(8.dp))
-                }
-                GlassPill(if (confirmClearDownloads) "确认清空" else "清空") {
-                    if (confirmClearDownloads) {
-                        confirmClearDownloads = false
-                        onClearDownloads()
-                    } else confirmClearDownloads = true
-                }
-            }
-        }
-        downloadError?.let {
-            Spacer(Modifier.height(10.dp))
-            Text(it, style = XmlyType.Meta, color = XmlyColors.Accent, lineHeight = 19.sp)
-        }
-        if (downloads.isNotEmpty()) {
-            Spacer(Modifier.height(12.dp))
-            downloads.forEach { item ->
-                Row(
-                    Modifier.fillMaxWidth().clip(RoundedCornerShape(XmlyRadius.Row))
-                        .background(XmlyColors.Card)
-                        .border(0.5.dp, XmlyColors.CardBorder, RoundedCornerShape(XmlyRadius.Row))
-                        .pressClickable(scale = 0.985f) { onPlayCached?.invoke(item) }
-                        .padding(12.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    CoverImage(item.coverUrl, Modifier.size(52.dp), corner = XmlyRadius.CoverSmall)
-                    Spacer(Modifier.width(13.dp))
-                    Column(Modifier.weight(1f)) {
-                        Text(item.track.title, style = XmlyType.BodyRegular,
-                            fontWeight = FontWeight.Medium, color = XmlyColors.TextPrimary,
-                            maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        Spacer(Modifier.height(3.dp))
-                        Text(
-                            listOfNotNull(
-                                item.albumTitle.ifBlank { null },
-                                formatBytes(item.sizeBytes),
-                                if (item.track.durationSec > 0) formatDuration(item.track.durationSec) else null,
-                            ).joinToString(" · "),
-                            style = XmlyType.Meta, color = XmlyColors.TextSecondary,
-                            maxLines = 1, overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                    Spacer(Modifier.width(8.dp))
-                    Box(
-                        Modifier.clip(CircleShape).background(XmlyColors.ChipBg)
-                            .pressClickable(scale = 0.92f) { onDeleteCached?.invoke(item) }
-                            .padding(horizontal = 11.dp, vertical = 6.dp)
-                    ) {
-                        Text("删除", style = XmlyType.Caption, fontWeight = FontWeight.SemiBold,
-                            color = XmlyColors.TextSecondary)
-                    }
-                }
-                Spacer(Modifier.height(10.dp))
-            }
-        }
-
-        // 云端行显示/起播断点要与本机合并结果一致：本机记录更新时
-        // 用本机断点，不能拿云端原始 breakSecond 把进度倒退。
-        val localByTrack = history.associateBy { it.track.id }
-        fun mergedCloudPosition(item: CloudHistoryItem): Long {
-            val local = localByTrack[item.track.id]
-            return if (local != null && local.updatedAtMs >= item.startedAtMs) {
-                local.positionMs
-            } else item.breakSecond * 1000L
-        }
-        // 继续收听（v3）：最近一条云端/本机记录大卡 + 断点进度
-        val cloudFirst = cloudHistory.firstOrNull()
-        val localFirst = history.firstOrNull()
-        // 本机刚听的比云端新时继续收听显示本机，不能被旧云端盖掉。
-        val continueLocal = if (
-            localFirst != null &&
-            (cloudFirst == null || localFirst.updatedAtMs > cloudFirst.startedAtMs)
-        ) localFirst else null
-        val continueCloud = if (continueLocal == null) cloudFirst else null
-        if (continueCloud != null || continueLocal != null) {
-            Spacer(Modifier.height(24.dp))
-            SectionTitle("继续收听", if (continueCloud != null) "云端同步" else "本机记录")
-            Spacer(Modifier.height(12.dp))
-            if (continueCloud != null) {
-                val continuePos = mergedCloudPosition(continueCloud)
-                ContinueCard(
-                    title = continueCloud.track.title,
-                    subtitle = "${continueCloud.group} · 上次听到 " +
-                        formatMs(continuePos) +
-                        if (continueCloud.track.durationSec > 0)
-                            " / ${formatDuration(continueCloud.track.durationSec)}" else "",
-                    coverUrl = continueCloud.coverUrl,
-                    fraction = if (continueCloud.track.durationSec > 0)
-                        continuePos / 1000f / continueCloud.track.durationSec else 0f,
-                ) {
-                    onPlayTrack(continueCloud.track, continueCloud.albumTitle,
-                        continueCloud.coverUrl, continuePos)
-                }
-            } else if (continueLocal != null) {
-                ContinueCard(
-                    title = continueLocal.track.title,
-                    subtitle = continueLocal.albumTitle +
-                        if (continueLocal.positionMs > 5000)
-                            " · 上次听到 ${formatMs(continueLocal.positionMs)}" else "",
-                    coverUrl = continueLocal.coverUrl,
-                    fraction = if (continueLocal.track.durationSec > 0)
-                        continueLocal.positionMs / 1000f / continueLocal.track.durationSec else 0f,
-                ) { onPlayTrack(continueLocal.track, continueLocal.albumTitle, continueLocal.coverUrl, 0L) }
-            }
-        }
-
-        // 收听历史封面墙（v3）+ 全部展开
-        Spacer(Modifier.height(24.dp))
-        Row(verticalAlignment = Alignment.Bottom) {
-            Text("收听历史", style = XmlyType.Section, color = XmlyColors.TextPrimary)
-            Spacer(Modifier.weight(1f))
-            if (loggedIn && cloudHistory.isNotEmpty()) {
-                Text(
-                    if (showAllHistory) "收起" else "全部 ${cloudHistory.size} 条 ›",
-                    style = XmlyType.Caption, color = XmlyColors.TextTertiary,
-                    modifier = Modifier.pressClickable(scale = 0.94f) {
-                        showAllHistory = !showAllHistory
-                    }.padding(horizontal = 4.dp, vertical = 4.dp),
-                )
-            } else {
-                Text(if (loggedIn) "账号云端同步" else "登录后同步官方历史",
-                    style = XmlyType.Caption, color = XmlyColors.TextTertiary)
-            }
-        }
         Spacer(Modifier.height(12.dp))
-        when {
-            !loggedIn -> Text("扫码登录后，这里会同步你在喜马拉雅官方 App 的收听历史。",
-                style = XmlyType.BodyRegular, color = XmlyColors.TextSecondary)
-            cloudHistory.isNotEmpty() -> {
-                Row(
-                    Modifier.horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(14.dp),
-                ) {
-                    cloudHistory.take(12).forEach { item ->
-                        Column(
-                            Modifier.width(84.dp)
-                                .pressClickable(scale = 0.96f) {
-                                    onPlayTrack(item.track, item.albumTitle, item.coverUrl,
-                                        mergedCloudPosition(item))
-                                }
+        LibraryTabs(activeSection, hasPlaylists) { section = it }
+        when (activeSection) {
+            LibraryTab.History -> {
+                // 云端行显示/起播断点要与本机合并结果一致：本机记录更新时
+                // 用本机断点，不能拿云端原始 breakSecond 把进度倒退。
+                val localByTrack = history.associateBy { it.track.id }
+                fun mergedCloudPosition(item: CloudHistoryItem): Long {
+                    val local = localByTrack[item.track.id]
+                    return if (local != null && local.updatedAtMs >= item.startedAtMs) {
+                        local.positionMs
+                    } else item.breakSecond * 1000L
+                }
+                // 继续收听（v3）：最近一条云端/本机记录大卡 + 断点进度
+                val cloudFirst = cloudHistory.firstOrNull()
+                val localFirst = history.firstOrNull()
+                // 本机刚听的比云端新时继续收听显示本机，不能被旧云端盖掉。
+                val continueLocal = if (
+                    localFirst != null &&
+                    (cloudFirst == null || localFirst.updatedAtMs > cloudFirst.startedAtMs)
+                ) localFirst else null
+                val continueCloud = if (continueLocal == null) cloudFirst else null
+                if (continueCloud != null || continueLocal != null) {
+                    Spacer(Modifier.height(24.dp))
+                    SectionTitle("继续收听", if (continueCloud != null) "云端同步" else "本机记录")
+                    Spacer(Modifier.height(12.dp))
+                    if (continueCloud != null) {
+                        val continuePos = mergedCloudPosition(continueCloud)
+                        ContinueCard(
+                            title = continueCloud.track.title,
+                            subtitle = "${continueCloud.group} · 上次听到 " +
+                                formatMs(continuePos) +
+                                if (continueCloud.track.durationSec > 0)
+                                    " / ${formatDuration(continueCloud.track.durationSec)}" else "",
+                            coverUrl = continueCloud.coverUrl,
+                            fraction = if (continueCloud.track.durationSec > 0)
+                                continuePos / 1000f / continueCloud.track.durationSec else 0f,
                         ) {
-                            CoverImage(item.coverUrl, Modifier.size(84.dp), corner = 18.dp)
-                            Spacer(Modifier.height(8.dp))
-                            Text(item.track.title, style = XmlyType.Meta,
-                                fontWeight = FontWeight.SemiBold, color = XmlyColors.TextPrimary,
-                                maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            Spacer(Modifier.height(2.dp))
-                            Text(item.group, style = XmlyType.Caption, color = XmlyColors.TextTertiary)
+                            onPlayTrack(continueCloud.track, continueCloud.albumTitle,
+                                continueCloud.coverUrl, continuePos)
                         }
+                    } else if (continueLocal != null) {
+                        ContinueCard(
+                            title = continueLocal.track.title,
+                            subtitle = continueLocal.albumTitle +
+                                if (continueLocal.positionMs > 5000)
+                                    " · 上次听到 ${formatMs(continueLocal.positionMs)}" else "",
+                            coverUrl = continueLocal.coverUrl,
+                            fraction = if (continueLocal.track.durationSec > 0)
+                                continueLocal.positionMs / 1000f / continueLocal.track.durationSec else 0f,
+                        ) { onPlayTrack(continueLocal.track, continueLocal.albumTitle, continueLocal.coverUrl, 0L) }
                     }
                 }
-                if (showAllHistory) {
-                    Spacer(Modifier.height(16.dp))
-                    var lastGroup: String? = null
-                    cloudHistory.forEach { item ->
-                        if (item.group != lastGroup) {
-                            lastGroup = item.group
-                            Text(item.group, style = XmlyType.Meta, color = XmlyColors.TextTertiary)
-                            Spacer(Modifier.height(8.dp))
+                if (loggedIn) {
+                    // 收听历史封面墙（v3）+ 全部展开
+                    Spacer(Modifier.height(24.dp))
+                    Row(verticalAlignment = Alignment.Bottom) {
+                        Text("云端历史", style = XmlyType.Section, color = XmlyColors.TextPrimary)
+                        Spacer(Modifier.weight(1f))
+                        if (loggedIn && cloudHistory.isNotEmpty()) {
+                            Text(
+                                if (showAllHistory) "收起" else "全部 ${cloudHistory.size} 条 ›",
+                                style = XmlyType.Caption, color = XmlyColors.TextTertiary,
+                                modifier = Modifier.pressClickable(scale = 0.94f) {
+                                    showAllHistory = !showAllHistory
+                                }.padding(horizontal = 4.dp, vertical = 4.dp),
+                            )
+                        } else {
+                            Text(if (loggedIn) "账号云端同步" else "登录后同步官方历史",
+                                style = XmlyType.Caption, color = XmlyColors.TextTertiary)
                         }
+                    }
+                    Spacer(Modifier.height(12.dp))
+                    when {
+                        cloudHistory.isNotEmpty() -> {
+                            Row(
+                                Modifier.horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(14.dp),
+                            ) {
+                                cloudHistory.take(12).forEach { item ->
+                                    Column(
+                                        Modifier.width(84.dp)
+                                            .pressClickable(scale = 0.96f) {
+                                                onPlayTrack(item.track, item.albumTitle, item.coverUrl,
+                                                    mergedCloudPosition(item))
+                                            }
+                                    ) {
+                                        CoverImage(item.coverUrl, Modifier.size(84.dp), corner = 18.dp)
+                                        Spacer(Modifier.height(8.dp))
+                                        Text(item.track.title, style = XmlyType.Meta,
+                                            fontWeight = FontWeight.SemiBold, color = XmlyColors.TextPrimary,
+                                            maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                        Spacer(Modifier.height(2.dp))
+                                        Text(item.group, style = XmlyType.Caption, color = XmlyColors.TextTertiary)
+                                    }
+                                }
+                            }
+                            if (showAllHistory) {
+                                Spacer(Modifier.height(16.dp))
+                                var lastGroup: String? = null
+                                cloudHistory.forEach { item ->
+                                    if (item.group != lastGroup) {
+                                        lastGroup = item.group
+                                        Text(item.group, style = XmlyType.Meta, color = XmlyColors.TextTertiary)
+                                        Spacer(Modifier.height(8.dp))
+                                    }
+                                    TrackMiniRow(
+                                        item.track.title,
+                                        item.albumTitle +
+                                            if (mergedCloudPosition(item) > 5_000)
+                                                " · 上次听到 ${formatMs(mergedCloudPosition(item))}" else "",
+                                        item.coverUrl,
+                                    ) {
+                                        onPlayTrack(item.track, item.albumTitle, item.coverUrl,
+                                            mergedCloudPosition(item))
+                                    }
+                                    Spacer(Modifier.height(10.dp))
+                                }
+                            }
+                        }
+                        cloudHistoryMessage != null -> Text(cloudHistoryMessage,
+                            style = XmlyType.BodyRegular, color = XmlyColors.TextSecondary)
+                        syncing -> Text("正在同步云端历史…",
+                            style = XmlyType.BodyRegular, color = XmlyColors.TextSecondary)
+                        else -> Text("云端还没有收听记录。在官方 App 听一集，回来点同步就能看到。",
+                            style = XmlyType.BodyRegular, color = XmlyColors.TextSecondary)
+                    }
+                } else if (history.isEmpty()) {
+                    Column(Modifier.fillMaxWidth().padding(vertical = 36.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally) {
+                        Icon(MiuixIcons.Regular.Playlist, null, Modifier.size(34.dp), tint = XmlyColors.TextTertiary)
+                        Spacer(Modifier.height(12.dp))
+                        Text("听过的节目会显示在这里", style = XmlyType.BodyRegular, color = XmlyColors.TextSecondary)
+                    }
+                }
+                // 本机历史（听屿里播过的 + 断点）
+                if (history.isNotEmpty()) {
+                    Spacer(Modifier.height(18.dp))
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            Text("本机记录", style = XmlyType.Section, color = XmlyColors.TextPrimary)
+                            Spacer(Modifier.height(3.dp))
+                            Text("听屿里播放过的节目与断点",
+                                style = XmlyType.Caption, color = XmlyColors.TextTertiary)
+                        }
+                        if (history.size > 20) {
+                            Text(
+                                if (showAllLocalHistory) "收起" else "全部 ${history.size} 条",
+                                style = XmlyType.Caption, color = XmlyColors.TextTertiary,
+                                modifier = Modifier.pressClickable(scale = 0.94f) {
+                                    showAllLocalHistory = !showAllLocalHistory
+                                }.padding(horizontal = 6.dp, vertical = 6.dp),
+                            )
+                            Spacer(Modifier.width(6.dp))
+                        }
+                        TextAction("清空") { confirmClearHistory = true }
+                    }
+                    Spacer(Modifier.height(12.dp))
+                    (if (showAllLocalHistory) history else history.take(20)).forEach { item ->
                         TrackMiniRow(
                             item.track.title,
-                            item.albumTitle +
-                                if (mergedCloudPosition(item) > 5_000)
-                                    " · 上次听到 ${formatMs(mergedCloudPosition(item))}" else "",
+                            item.albumTitle + if (item.positionMs > 5000) " · 续播 ${formatMs(item.positionMs)}" else "",
                             item.coverUrl,
-                        ) {
-                            onPlayTrack(item.track, item.albumTitle, item.coverUrl,
-                                mergedCloudPosition(item))
+                        ) { onPlayTrack(item.track, item.albumTitle, item.coverUrl, 0L) }
+                        Spacer(Modifier.height(10.dp))
+                    }
+                }
+            }
+            LibraryTab.Favorites -> {
+                if (!loggedIn || (subscriptions.isEmpty() && likedTracks.isEmpty() && following.isEmpty())) {
+                    Spacer(Modifier.height(20.dp))
+                    Text(when {
+                        !loggedIn -> "登录后可查看订阅、喜欢的声音和关注的主播"
+                        syncing -> "正在同步收藏…"
+                        else -> "暂无订阅、喜欢或关注的内容"
+                    }, style = XmlyType.BodyRegular, color = XmlyColors.TextSecondary)
+                }
+                // 关注的主播（v3 单卡行）
+                if (loggedIn && following.isNotEmpty()) {
+                    Spacer(Modifier.height(24.dp))
+                    Row(verticalAlignment = Alignment.Bottom) {
+                        SectionTitle("关注的主播", "账号云端同步")
+                        Spacer(Modifier.weight(1f))
+                        if (following.size > 10) {
+                            Text(
+                                if (showAllFollowing) "收起" else "全部 ${following.size} 位 ›",
+                                style = XmlyType.Caption, color = XmlyColors.TextTertiary,
+                                modifier = Modifier.pressClickable(scale = 0.94f) {
+                                    showAllFollowing = !showAllFollowing
+                                }.padding(horizontal = 4.dp, vertical = 4.dp),
+                            )
+                        }
+                    }
+                    Spacer(Modifier.height(12.dp))
+                    Column(
+                        Modifier.fillMaxWidth()
+                            .shadow(6.dp, RoundedCornerShape(XmlyRadius.Card), clip = false,
+                                ambientColor = XmlyColors.Shadow.copy(alpha = 0.05f),
+                                spotColor = XmlyColors.Shadow.copy(alpha = 0.08f))
+                            .clip(RoundedCornerShape(XmlyRadius.Card)).background(XmlyColors.Card)
+                            .border(0.5.dp, XmlyColors.CardBorder, RoundedCornerShape(XmlyRadius.Card))
+                            .padding(vertical = 4.dp)
+                    ) {
+                        val visibleFollowing =
+                            if (showAllFollowing) following else following.take(10)
+                        visibleFollowing.forEachIndexed { i, anchor ->
+                            Row(
+                                Modifier.fillMaxWidth()
+                                    .then(
+                                        if (onSearchAnchor != null) {
+                                            Modifier.pressClickable(scale = 0.99f) {
+                                                onSearchAnchor(anchor)
+                                            }
+                                        } else Modifier
+                                    )
+                                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                CoverImage(anchor.coverUrl, Modifier.size(46.dp), corner = XmlyRadius.CoverSmall)
+                                Spacer(Modifier.width(13.dp))
+                                Column(Modifier.weight(1f)) {
+                                    Text(anchor.nickname, style = XmlyType.BodyRegular,
+                                        fontWeight = FontWeight.SemiBold, color = XmlyColors.TextPrimary,
+                                        maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    Spacer(Modifier.height(2.dp))
+                                    Text(
+                                        listOfNotNull(
+                                            if (anchor.albumCount > 0) "${anchor.albumCount}个专辑" else null,
+                                            if (anchor.fansCount > 0) "${formatCount(anchor.fansCount)} 粉丝" else null,
+                                            if (onSearchAnchor != null) "点看专辑" else null,
+                                        ).joinToString(" · "),
+                                        style = XmlyType.Meta, color = XmlyColors.TextSecondary,
+                                    )
+                                }
+                            }
+                            if (i < visibleFollowing.lastIndex) {
+                                Box(Modifier.fillMaxWidth().padding(start = 73.dp, end = 14.dp)
+                                    .height(0.5.dp).background(XmlyColors.Divider))
+                            }
+                        }
+                    }
+                }
+
+                if (loggedIn && subscriptions.isNotEmpty()) {
+                    Spacer(Modifier.height(24.dp))
+                    Row(verticalAlignment = Alignment.Bottom) {
+                        SectionTitle("我的订阅", "账号云端同步")
+                        Spacer(Modifier.weight(1f))
+                        if (subscriptions.size > 5 && onOpenSubscriptions != null) {
+                            Text(
+                                "全部 ${subscriptions.size} 本 ›",
+                                style = XmlyType.Caption, color = XmlyColors.TextTertiary,
+                                modifier = Modifier.pressClickable(scale = 0.94f) {
+                                    onOpenSubscriptions()
+                                }.padding(horizontal = 4.dp, vertical = 4.dp),
+                            )
+                        }
+                    }
+                    Spacer(Modifier.height(12.dp))
+                    subscriptions.take(5).forEach { album ->
+                        AlbumRow(album) { onOpenAlbum(album) }
+                        Spacer(Modifier.height(10.dp))
+                    }
+                }
+
+                if (loggedIn && likedTracks.isNotEmpty()) {
+                    Spacer(Modifier.height(18.dp))
+                    Row(verticalAlignment = Alignment.Bottom) {
+                        SectionTitle("我喜欢的声音", "账号云端同步")
+                        Spacer(Modifier.weight(1f))
+                        if (likedTracks.size > 10) {
+                            Text(
+                                if (showAllLiked) "收起" else "全部 ${likedTracks.size} 集 ›",
+                                style = XmlyType.Caption, color = XmlyColors.TextTertiary,
+                                modifier = Modifier.pressClickable(scale = 0.94f) {
+                                    showAllLiked = !showAllLiked
+                                }.padding(horizontal = 4.dp, vertical = 4.dp),
+                            )
+                        }
+                    }
+                    Spacer(Modifier.height(12.dp))
+                    (if (showAllLiked) likedTracks else likedTracks.take(10)).forEach { track ->
+                        TrackMiniRow(track.title, track.albumTitle ?: track.anchorName ?: "", track.coverUrl) {
+                            onPlayTrack(track, track.albumTitle.orEmpty(), track.coverUrl, 0L)
                         }
                         Spacer(Modifier.height(10.dp))
                     }
                 }
             }
-            cloudHistoryMessage != null -> Text(cloudHistoryMessage,
-                style = XmlyType.BodyRegular, color = XmlyColors.TextSecondary)
-            syncing -> Text("正在同步云端历史…",
-                style = XmlyType.BodyRegular, color = XmlyColors.TextSecondary)
-            else -> Text("云端还没有收听记录。在官方 App 听一集，回来点同步就能看到。",
-                style = XmlyType.BodyRegular, color = XmlyColors.TextSecondary)
-        }
-
-        // 关注的主播（v3 单卡行）
-        if (loggedIn && following.isNotEmpty()) {
-            Spacer(Modifier.height(24.dp))
-            Row(verticalAlignment = Alignment.Bottom) {
-                SectionTitle("关注的主播", "账号云端同步")
-                Spacer(Modifier.weight(1f))
-                if (following.size > 10) {
-                    Text(
-                        if (showAllFollowing) "收起" else "全部 ${following.size} 位 ›",
-                        style = XmlyType.Caption, color = XmlyColors.TextTertiary,
-                        modifier = Modifier.pressClickable(scale = 0.94f) {
-                            showAllFollowing = !showAllFollowing
-                        }.padding(horizontal = 4.dp, vertical = 4.dp),
-                    )
+            LibraryTab.Downloads -> {
+                // 离线缓存：单集缓存列表，断网可播
+                Spacer(Modifier.height(24.dp))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text("离线缓存", style = XmlyType.Section, color = XmlyColors.TextPrimary)
+                        Spacer(Modifier.height(3.dp))
+                        Text(
+                            if (downloads.isEmpty()) "在专辑页点「缓存」，节目就能断网听"
+                            else "${downloads.size} 集 · 共 ${formatBytes(downloadsTotalBytes)}",
+                            style = XmlyType.Caption, color = XmlyColors.TextTertiary,
+                        )
+                    }
+                    if (downloads.isNotEmpty() && onClearDownloads != null) {
+                        TextAction("清空") { confirmClearDownloads = true }
+                    }
                 }
-            }
-            Spacer(Modifier.height(12.dp))
-            Column(
-                Modifier.fillMaxWidth()
-                    .shadow(6.dp, RoundedCornerShape(XmlyRadius.Card), clip = false,
-                        ambientColor = XmlyColors.Shadow.copy(alpha = 0.05f),
-                        spotColor = XmlyColors.Shadow.copy(alpha = 0.08f))
-                    .clip(RoundedCornerShape(XmlyRadius.Card)).background(XmlyColors.Card)
-                    .border(0.5.dp, XmlyColors.CardBorder, RoundedCornerShape(XmlyRadius.Card))
-                    .padding(vertical = 4.dp)
-            ) {
-                val visibleFollowing =
-                    if (showAllFollowing) following else following.take(10)
-                visibleFollowing.forEachIndexed { i, anchor ->
-                    Row(
-                        Modifier.fillMaxWidth()
-                            .then(
-                                if (onSearchAnchor != null) {
-                                    Modifier.pressClickable(scale = 0.99f) {
-                                        onSearchAnchor(anchor)
-                                    }
-                                } else Modifier
-                            )
-                            .padding(horizontal = 14.dp, vertical = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        CoverImage(anchor.coverUrl, Modifier.size(46.dp), corner = XmlyRadius.CoverSmall)
-                        Spacer(Modifier.width(13.dp))
-                        Column(Modifier.weight(1f)) {
-                            Text(anchor.nickname, style = XmlyType.BodyRegular,
-                                fontWeight = FontWeight.SemiBold, color = XmlyColors.TextPrimary,
-                                maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            Spacer(Modifier.height(2.dp))
-                            Text(
-                                listOfNotNull(
-                                    if (anchor.albumCount > 0) "${anchor.albumCount}个专辑" else null,
-                                    if (anchor.fansCount > 0) "${formatCount(anchor.fansCount)} 粉丝" else null,
-                                    if (onSearchAnchor != null) "点看专辑" else null,
-                                ).joinToString(" · "),
-                                style = XmlyType.Meta, color = XmlyColors.TextSecondary,
-                            )
+                downloadError?.let {
+                    Spacer(Modifier.height(10.dp))
+                    Text(it, style = XmlyType.Meta, color = XmlyColors.Accent, lineHeight = 19.sp)
+                }
+                if (downloads.isNotEmpty()) {
+                    Spacer(Modifier.height(12.dp))
+                    downloads.take(downloadLimit).forEach { item ->
+                        Row(
+                            Modifier.fillMaxWidth().clip(RoundedCornerShape(XmlyRadius.Row))
+                                .background(XmlyColors.Card)
+                                .border(0.5.dp, XmlyColors.CardBorder, RoundedCornerShape(XmlyRadius.Row))
+                                .pressClickable(scale = 0.985f) { onPlayCached?.invoke(item) }
+                                .padding(12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            CoverImage(item.coverUrl, Modifier.size(52.dp), corner = XmlyRadius.CoverSmall)
+                            Spacer(Modifier.width(13.dp))
+                            Column(Modifier.weight(1f)) {
+                                Text(item.track.title, style = XmlyType.BodyRegular,
+                                    fontWeight = FontWeight.Medium, color = XmlyColors.TextPrimary,
+                                    maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Spacer(Modifier.height(3.dp))
+                                Text(
+                                    listOfNotNull(
+                                        item.albumTitle.ifBlank { null },
+                                        formatBytes(item.sizeBytes),
+                                        if (item.track.durationSec > 0) formatDuration(item.track.durationSec) else null,
+                                    ).joinToString(" · "),
+                                    style = XmlyType.Meta, color = XmlyColors.TextSecondary,
+                                    maxLines = 1, overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            if (onDeleteCached != null) TextAction("删除") { deleteItem = item }
                         }
+                        Spacer(Modifier.height(10.dp))
                     }
-                    if (i < visibleFollowing.lastIndex) {
-                        Box(Modifier.fillMaxWidth().padding(start = 73.dp, end = 14.dp)
-                            .height(0.5.dp).background(XmlyColors.Divider))
-                    }
+                    if (downloads.size > downloadLimit) TextAction("显示更多下载", accent = true) { downloadLimit += 20 }
                 }
             }
-        }
-
-        if (loggedIn && subscriptions.isNotEmpty()) {
-            Spacer(Modifier.height(24.dp))
-            Row(verticalAlignment = Alignment.Bottom) {
-                SectionTitle("我的订阅", "账号云端同步")
-                Spacer(Modifier.weight(1f))
-                if (subscriptions.size > 5 && onOpenSubscriptions != null) {
-                    Text(
-                        "全部 ${subscriptions.size} 本 ›",
-                        style = XmlyType.Caption, color = XmlyColors.TextTertiary,
-                        modifier = Modifier.pressClickable(scale = 0.94f) {
-                            onOpenSubscriptions()
-                        }.padding(horizontal = 4.dp, vertical = 4.dp),
+            LibraryTab.Playlists -> {
+                // 播放列表：本机自建多列表，跨专辑连播（未登录也能用）
+                if (onOpenPlaylist != null && onCreatePlaylist != null) {
+                    Spacer(Modifier.height(24.dp))
+                    PlaylistSection(
+                        playlists = playlists,
+                        onOpen = onOpenPlaylist,
+                        onCreate = onCreatePlaylist,
                     )
                 }
-            }
-            Spacer(Modifier.height(12.dp))
-            subscriptions.take(5).forEachIndexed { index, album ->
-                AlbumRow(album, entranceIndex = index) { onOpenAlbum(album) }
-                Spacer(Modifier.height(10.dp))
-            }
-        }
-
-        if (loggedIn && likedTracks.isNotEmpty()) {
-            Spacer(Modifier.height(18.dp))
-            Row(verticalAlignment = Alignment.Bottom) {
-                SectionTitle("我喜欢的声音", "账号云端同步")
-                Spacer(Modifier.weight(1f))
-                if (likedTracks.size > 10) {
-                    Text(
-                        if (showAllLiked) "收起" else "全部 ${likedTracks.size} 集 ›",
-                        style = XmlyType.Caption, color = XmlyColors.TextTertiary,
-                        modifier = Modifier.pressClickable(scale = 0.94f) {
-                            showAllLiked = !showAllLiked
-                        }.padding(horizontal = 4.dp, vertical = 4.dp),
-                    )
-                }
-            }
-            Spacer(Modifier.height(12.dp))
-            (if (showAllLiked) likedTracks else likedTracks.take(10)).forEach { track ->
-                TrackMiniRow(track.title, track.albumTitle ?: track.anchorName ?: "", track.coverUrl) {
-                    onPlayTrack(track, track.albumTitle.orEmpty(), track.coverUrl, 0L)
-                }
-                Spacer(Modifier.height(10.dp))
-            }
-        }
-
-        // 本机历史（听屿里播过的 + 断点）
-        if (history.isNotEmpty()) {
-            Spacer(Modifier.height(18.dp))
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Column(Modifier.weight(1f)) {
-                    Text("本机记录", style = XmlyType.Section, color = XmlyColors.TextPrimary)
-                    Spacer(Modifier.height(3.dp))
-                    Text("听屿里播放过的节目与断点",
-                        style = XmlyType.Caption, color = XmlyColors.TextTertiary)
-                }
-                if (history.size > 20) {
-                    Text(
-                        if (showAllLocalHistory) "收起" else "全部 ${history.size} 条",
-                        style = XmlyType.Caption, color = XmlyColors.TextTertiary,
-                        modifier = Modifier.pressClickable(scale = 0.94f) {
-                            showAllLocalHistory = !showAllLocalHistory
-                        }.padding(horizontal = 6.dp, vertical = 6.dp),
-                    )
-                    Spacer(Modifier.width(6.dp))
-                }
-                if (confirmClearHistory) {
-                    GlassPill("取消") { confirmClearHistory = false }
-                    Spacer(Modifier.width(8.dp))
-                }
-                GlassPill(if (confirmClearHistory) "确认清空" else "清空") {
-                    if (confirmClearHistory) {
-                        confirmClearHistory = false
-                        onClearHistory()
-                    } else confirmClearHistory = true
-                }
-            }
-            Spacer(Modifier.height(12.dp))
-            (if (showAllLocalHistory) history else history.take(20)).forEach { item ->
-                TrackMiniRow(
-                    item.track.title,
-                    item.albumTitle + if (item.positionMs > 5000) " · 续播 ${formatMs(item.positionMs)}" else "",
-                    item.coverUrl,
-                ) { onPlayTrack(item.track, item.albumTitle, item.coverUrl, 0L) }
-                Spacer(Modifier.height(10.dp))
             }
         }
         Spacer(Modifier.height(bottomInset))
@@ -2366,7 +2184,7 @@ fun CommentsScreen(
                 .padding(vertical = 6.dp),
         ) {
             itemsIndexed(comments) { index, comment ->
-                Column(Modifier.entrance(index, key = comment.id).fillMaxWidth()
+                Column(Modifier.fillMaxWidth()
                     .padding(horizontal = 16.dp, vertical = 12.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         CoverImage(comment.avatarUrl, Modifier.size(38.dp), corner = 19.dp,

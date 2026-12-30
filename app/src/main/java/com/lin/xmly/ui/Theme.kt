@@ -13,32 +13,20 @@ import top.yukonga.miuix.kmp.theme.MiuixTheme
 import top.yukonga.miuix.kmp.theme.darkColorScheme
 import top.yukonga.miuix.kmp.theme.lightColorScheme
 
-/**
- * HyperOS 风格设计 token（v2 打磨版）。
- *
- * 原则：浅冷灰底 + 纯白卡片 + 发丝描边 + 极柔阴影，橙色只做点缀；
- * 玻璃 = miuix-blur 真 backdrop（浮动层透出滚动内容并模糊）+ 白色
- * 混色提亮 + BloomStroke 高光描边，不再是半透明白假玻璃。
- * 圆角/间距/字阶全走下面这套刻度，不随手写数值。
- */
-/**
- * 颜色 token 随深色模式切换：dark 是 Compose state，界面读 token 时
- * 自动订阅，切换模式整屏重组。深色走 HyperOS 式深灰底 + 提亮卡片，
- * 玻璃混色从白转深灰，橙色点缀不变。
- */
+/** 共享界面色。高频阅读信息使用一级和二级文字色，弱提示单独降级。 */
 object XmlyColors {
     var dark by mutableStateOf(false)
 
-    val Bg get() = if (dark) Color(0xFF101114) else Color(0xFFF2F3F6)
+    val Bg get() = if (dark) Color(0xFF101114) else Color(0xFFF5F6F8)
     val Card get() = if (dark) Color(0xFF1D1F24) else Color.White
     val TextPrimary get() = if (dark) Color(0xFFF2F3F6) else Color(0xFF191B1F)
-    val TextSecondary get() = if (dark) Color(0xFFA6ABB5) else Color(0xFF7A7E87)
-    val TextTertiary get() = if (dark) Color(0xFF6E737E) else Color(0xFFA6ABB5)
+    val TextSecondary get() = if (dark) Color(0xFFB8BDC8) else Color(0xFF606570)
+    val TextTertiary get() = if (dark) Color(0xFF969DAA) else Color(0xFF757B87)
     val Accent = Color(0xFFF45A2A)
-    val AccentDeep get() = if (dark) Color(0xFFFF7A4D) else Color(0xFFE04A1E)
-    val AccentSoft get() = if (dark) Color(0xFF3A231B) else Color(0xFFFFEAE2)
-    val ChipBg get() = if (dark) Color(0xFF2A2C32) else Color(0xFFE9EAEE)
-    val Divider get() = if (dark) Color(0x14FFFFFF) else Color(0x0A000000)
+    val AccentDeep get() = if (dark) Color(0xFFFF7A4D) else Color(0xFFC54015)
+    val AccentSoft get() = if (dark) Color(0xFF4C2B20) else Color(0xFFFFE8DB)
+    val ChipBg get() = if (dark) Color(0xFF2A2C32) else Color(0xFFE9EBF0)
+    val Divider get() = if (dark) Color(0x14FFFFFF) else Color(0x10000000)
     val CardBorder get() = if (dark) Color(0x1AFFFFFF) else Color(0x0D000000)
 
     /** 反色按钮（黑圆播放键）：浅色黑底白字，深色白底黑字。 */
@@ -50,8 +38,8 @@ object XmlyColors {
         else Color.White.copy(alpha = 0.52f)
 
     /** 无 backdrop 时的降级玻璃底（搜索框等内容层内元素）。 */
-    val GlassFallback get() = if (dark) Color(0xFF23252B).copy(alpha = 0.82f)
-        else Color.White.copy(alpha = 0.78f)
+    val GlassFallback get() = if (dark) Color(0xFF23252B).copy(alpha = 0.94f)
+        else Color.White.copy(alpha = 0.94f)
     val GlassBorder get() = if (dark) Color.White.copy(alpha = 0.16f)
         else Color.White.copy(alpha = 0.65f)
 
@@ -116,12 +104,12 @@ object XmlySpace {
 
 /** 字阶：大标题收紧字距，正文行高 1.45，元信息降一档灰。 */
 object XmlyType {
-    val Display = TextStyle(fontSize = 32.sp, fontWeight = FontWeight.Bold, letterSpacing = (-0.5).sp)
+    val Display = TextStyle(fontSize = 30.sp, fontWeight = FontWeight.Bold, letterSpacing = (-0.5).sp)
     val Title = TextStyle(fontSize = 21.sp, fontWeight = FontWeight.Bold, letterSpacing = (-0.3).sp, lineHeight = 27.sp)
-    val Section = TextStyle(fontSize = 17.sp, fontWeight = FontWeight.Bold, letterSpacing = (-0.2).sp)
+    val Section = TextStyle(fontSize = 18.sp, fontWeight = FontWeight.Bold, letterSpacing = (-0.2).sp)
     val Body = TextStyle(fontSize = 16.sp, fontWeight = FontWeight.SemiBold, lineHeight = 22.sp)
     val BodyRegular = TextStyle(fontSize = 15.sp, lineHeight = 22.sp)
-    val Meta = TextStyle(fontSize = 12.5.sp, lineHeight = 17.sp)
+    val Meta = TextStyle(fontSize = 13.sp, lineHeight = 18.sp)
     val Caption = TextStyle(fontSize = 12.sp, lineHeight = 16.sp)
 }
 

@@ -22,8 +22,8 @@ android {
         // lin 的小米 15 Pro 远高于此；不为旧机型做降级包袱。
         minSdk = 33
         targetSdk = 37
-        versionCode = 23
-        versionName = "0.7.2"
+        versionCode = 37
+        versionName = "0.7.2-AI.15"
         ndk { abiFilters += "arm64-v8a" }
         // 轻量化：只保留简体中文资源（其余语言走默认 values），
         // 砍掉 core/media3 带进来的 70+ 语言包。
@@ -49,9 +49,7 @@ android {
             isMinifyEnabled = true
             isShrinkResources = true
             isDebuggable = false
-            // 个人学习测试：沿用 debug 签名，Release 可直接覆盖安装已装的 Debug 版，
-            // 不必卸载清登录态。正式分发前再换独立 keystore。
-            signingConfig = signingConfigs.getByName("debug")
+            // 默认生成未签名的 Release，发布时在仓库外使用原签名密钥。
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
         }
     }
@@ -81,6 +79,8 @@ android {
 }
 
 dependencies {
+    implementation("net.java.dev.jna:jna:5.18.1@aar")
+    implementation("com.alphacephei:vosk-android:0.3.75@aar")
     // activity-ktx/core-ktx 虽未直接使用，但声明它们把传递依赖钉到
     // 本地种子仓已有的新版本（去掉会回落到未缓存的旧版、离线构建失败）；
     // 包体由 R8 裁剪，不靠删声明。

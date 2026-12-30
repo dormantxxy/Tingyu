@@ -2,6 +2,8 @@ package com.lin.xmly.data
 
 import android.content.Context
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.snapshotFlow
+import kotlinx.coroutines.flow.first
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -58,6 +60,7 @@ class DownloadStore(
     private val prefs = context.getSharedPreferences("xmly_downloads", Context.MODE_PRIVATE)
     private val dir = File(context.filesDir, "downloads").apply { mkdirs() }
     private val scope = CoroutineScope(Dispatchers.Main)
+    val transcripts = com.lin.xmly.transcript.TranscriptStore.get(context)
     private val jobs = mutableMapOf<Long, Job>()
     /** 同时下载上限 2：多集连点不能无限并发抢带宽/连接。 */
     private val downloadSemaphore = Semaphore(MAX_CONCURRENT_DOWNLOADS)
@@ -66,6 +69,46 @@ class DownloadStore(
     /** 每次下载一个代次：取消后立刻重下，旧协程不能删新文件/清新进度。 */
     private val generations = mutableMapOf<Long, Long>()
     private var nextGeneration = 0L
+    private val budget = AudioBudget()
+    var limitMb by mutableStateOf(prefs.getInt("limit_mb", 0).takeIf { it in audioLimitsMb } ?: 0)
+        private set
+    var cleanFinished by mutableStateOf(prefs.getBoolean("clean_finished", false))
+        private set
+    val retryAttempts = mutableStateMapOf<Long, Int>()
+    private var playingId: Long? = null
+
+    fun changeLimit(mb: Int) {
+        require(mb in audioLimitsMb)
+        limitMb = mb
+        budget.configure(mb * MIB, totalBytes())
+        prefs.edit().putInt("limit_mb", mb).apply()
+    }
+
+    fun changeCleanFinished(enabled: Boolean) {
+        cleanFinished = enabled
+        prefs.edit().putBoolean("clean_finished", enabled).apply()
+    }
+
+    fun playbackChanged(id: Long?) { playingId = id }
+
+    // A completed cache entry may still be feeding local recognition. Never
+    // delete a later replacement or clear the user's model or transcript here.
+    fun listenedToEnd(id: Long) {
+        if (!cleanFinished) return
+        val entry = items.firstOrNull { it.track.id == id } ?: return
+        scope.launch {
+            snapshotFlow {
+                !cleanFinished || !transcripts.running ||
+                    (transcripts.preparingId ?: transcripts.trackId) != id
+            }.first { it }
+            if (!cleanFinished || items.none { it === entry }) return@launch
+            if (playingId == id) return@launch
+            val file = fileFor(id)
+            if (file.exists() && !file.delete()) return@launch
+            items = items.filterNot { it === entry }
+            save()
+        }
+    }
 
     var items by mutableStateOf<List<CachedTrack>>(emptyList()); private set
     /** trackId -> 0f..1f，未知总长时为 -1f。 */
@@ -74,6 +117,7 @@ class DownloadStore(
 
     init {
         items = load()
+        budget.configure(limitMb * MIB, totalBytes())
         // 对账只在进程内第一个实例执行：PlaybackService 等后续实例
         // 构造时若再对账，会把正在下载的 .part 当孤儿删掉、下载必失败。
         // 后续实例只读元数据，不删文件、不回写。
@@ -114,6 +158,12 @@ class DownloadStore(
 
     fun totalBytes(): Long = items.sumOf { it.sizeBytes }
 
+    internal suspend fun storageUsage() = withContext(Dispatchers.IO) {
+        val audio = dir.listFiles().orEmpty().sumOf { if (it.isFile) it.length() else 0L }
+        val model = transcripts.currentModelBytes()
+        StorageUsage(audio, model, transcripts.documentBytes())
+    }
+
     fun download(
         track: Track,
         albumTitle: String,
@@ -134,20 +184,37 @@ class DownloadStore(
         lateinit var job: Job
         job = scope.launch {
             try {
-                // 并发上限 2：超出的排队等许可（取消可打断等待），
-                // 不无限并发。排队期间 progress 已占位，界面显示下载中。
-                val size = downloadSemaphore.withPermit {
-                    val url = resolveUrl(track)
-                    if (generations[track.id] != generation) {
-                        throw CancellationException("download superseded")
-                    }
-                    withContext(Dispatchers.IO) {
-                        fetchToFile(url, track.id, generation)
+                val part = File(dir, "${track.id}.$generation.part")
+                val size = retryCacheDownload(
+                    retryable = { error ->
+                        when {
+                            BatchCachePolicy.isUnauthorized(error) -> false
+                            error is ApiException -> error.ret?.let(::retryableHttp)
+                                ?: listOf("网络超时", "网络连接失败", "网络请求失败", "连不上喜马拉雅")
+                                    .any { error.message.orEmpty().startsWith(it) }
+                            else -> isTemporaryFailure(error)
+                        }
+                    },
+                    onRetry = { attempt ->
+                        budget.release(generation)
+                        retryAttempts[track.id] = attempt
+                        progress[track.id] = -1f
+                    },
+                ) {
+                    // Release the slot while waiting, then request a fresh authorized URL.
+                    downloadSemaphore.withPermit {
+                        budget.reserve(generation, 1)
+                        val url = resolveUrl(track)
+                        currentCoroutineContext().ensureActive()
+                        withContext(Dispatchers.IO) { fetchToFile(url, track.id, generation) }
                     }
                 }
-                if (generations[track.id] != generation) {
-                    fileFor(track.id).delete()
-                    throw CancellationException("download superseded")
+                currentCoroutineContext().ensureActive()
+                if (generations[track.id] != generation) throw CancellationException("download superseded")
+                // Commit on the main thread with the generation check. Only a verified
+                // file in the same directory is ever renamed to the playable path.
+                budget.commit(generation, size) {
+                    check(part.renameTo(fileFor(track.id))) { "无法保存音频，请检查存储空间" }
                 }
                 val item = CachedTrack(
                     track = track,
@@ -167,17 +234,17 @@ class DownloadStore(
                 onFinished?.invoke(false, e)
                 throw e
             } catch (e: Exception) {
-                // 失败（非取消）清掉自己这一代的 .part，不留残文件占空间；
-                // 文件名带代次，删的必是自己的，不碰重下的新任务。
-                File(dir, "${track.id}.$generation.part").delete()
                 if (reportError && generations[track.id] == generation) {
                     lastError = e.message ?: "缓存失败，检查网络后重试"
                 }
                 onFinished?.invoke(false, e)
             } finally {
+                budget.release(generation)
+                File(dir, "${track.id}.$generation.part").delete()
                 // 只清自己这一代的进度/job，取消后重下的新任务不受影响。
                 if (generations[track.id] == generation) {
                     generations.remove(track.id)
+                    retryAttempts.remove(track.id)
                     progress.remove(track.id)
                 }
                 if (jobs[track.id] === job) jobs.remove(track.id)
@@ -189,12 +256,14 @@ class DownloadStore(
     fun cancel(trackId: Long) {
         // 先作废代次再发取消信号：阻塞读循环会 ensureActive 停下并删
         // 自己那份 part；即使取消后立刻重下，旧协程也不能落盘复活。
-        generations.remove(trackId)
+        generations.remove(trackId)?.let(budget::release)
+        retryAttempts.remove(trackId)
         progress.remove(trackId)
         jobs[trackId]?.cancel()
     }
 
     fun delete(trackId: Long) {
+        if (!transcripts.options.keepText) transcripts.delete(trackId)
         cancel(trackId)
         fileFor(trackId).delete()
         deletePartFiles(trackId)
@@ -203,6 +272,7 @@ class DownloadStore(
     }
 
     fun clearAll() {
+        if (!transcripts.options.keepText) transcripts.clear()
         // 正在下载的也要取消（旧版只清已缓存，下载完又冒出来）。
         val ids = (items.map { it.track.id } + jobs.keys + progress.keys).distinct()
         ids.forEach { cancel(it); fileFor(it).delete() }
@@ -237,17 +307,17 @@ class DownloadStore(
         conn.setRequestProperty("Referer", "https://www.ximalaya.com/")
         try {
             if (conn.responseCode !in 200..299) {
-                throw IllegalStateException("缓存失败（HTTP ${conn.responseCode}），地址可能已失效，稍后再试")
+                throw CacheHttpError(conn.responseCode)
             }
             val contentType = conn.contentType?.lowercase().orEmpty()
             if (contentType.startsWith("text/") || contentType.contains("json")) {
                 throw IllegalStateException("缓存失败：服务器返回的不是音频，稍后再试")
             }
             val total = conn.contentLengthLong
+            if (total > 0) budget.reserve(generation, total)
             var done = 0L
             var lastProgressAt = 0L
             var lastProgressFraction = -1f
-            try {
             conn.inputStream.use { input ->
                 part.outputStream().use { output ->
                     val buf = ByteArray(64 * 1024)
@@ -255,9 +325,11 @@ class DownloadStore(
                         currentCoroutineContext().ensureActive()
                         val n = input.read(buf)
                         if (n <= 0) break
+                        currentCoroutineContext().ensureActive()
+                        if (done + n > total) budget.reserve(generation, done + n)
                         output.write(buf, 0, n)
                         done += n
-                        if (total > 0 && generations[trackId] == generation) {
+                        if (total > 0) {
                             val f = (done.toFloat() / total).coerceIn(0f, 1f)
                             // 每 64KB 一块就切主线程刷进度会让界面高频重组；
                             // 节流到 250ms / 变化 1% 才报，完成必报。
@@ -277,37 +349,13 @@ class DownloadStore(
                     }
                 }
             }
-            } catch (e: CancellationException) {
-                part.delete()
-                throw e
-            }
             currentCoroutineContext().ensureActive()
-            if (generations[trackId] != generation) {
-                part.delete()
-                throw CancellationException("download superseded")
-            }
-            if (done <= 0) throw IllegalStateException("缓存失败：没有下载到音频")
-            if (!looksLikeAudio(part)) {
-                part.delete()
-                throw IllegalStateException("缓存失败：服务器返回的不是音频，稍后再试")
-            }
-            if (total > 0 && done < total) {
-                part.delete()
-                throw IllegalStateException("缓存中断：只下载到一部分，检查网络后重试")
-            }
-            val target = fileFor(trackId)
-            target.delete()
-            if (!part.renameTo(target)) {
-                part.copyTo(target, overwrite = true)
-                part.delete()
-            }
-            return target.length()
-        } catch (e: CancellationException) {
-            part.delete()
-            throw e
+            if (done == 0L || total > 0 && done < total)
+                throw java.io.EOFException("音频下载中断，请检查网络后重试")
+            if (!looksLikeAudio(part))
+                throw IllegalStateException("服务器返回的不是音频，稍后再试")
+            return done
         } catch (e: Exception) {
-            // 失败（非取消）一律删 .part：HTTP 错误/非音频/截断/IO 异常
-            // 都不留半成品（旧版 done<=0 等路径会漏删）。
             part.delete()
             throw e
         } finally {
@@ -323,6 +371,16 @@ class DownloadStore(
     }
 
     companion object {
+        @Volatile private var instance: DownloadStore? = null
+
+        fun get(context: Context): DownloadStore = instance ?: synchronized(this) {
+            instance ?: run {
+                val app = context.applicationContext
+                val settings = SettingsStore(app)
+                DownloadStore(app) { settings.quality }.also { instance = it }
+            }
+        }
+
         private const val KEY = "downloads_json"
         private const val KEY_CORRUPT_BACKUP = "downloads_json_corrupt_backup"
         internal const val MAX_CONCURRENT_DOWNLOADS = 2
@@ -409,6 +467,7 @@ class DownloadStore(
     }
 
     private fun save() {
+        budget.configure(limitMb * MIB, totalBytes())
         // 元数据损坏且无新条目时不回写：空表会覆盖掉可恢复的原串。
         if (metadataCorrupt && items.isEmpty()) return
         val arr = JSONArray()

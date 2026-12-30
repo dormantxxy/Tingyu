@@ -6,20 +6,14 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.lifecycle.lifecycleScope
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.core.Animatable
-import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.tween
-import androidx.compose.animation.expandVertically
+
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
-import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -28,11 +22,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.statusBarsPadding
-import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -46,10 +36,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.lin.xmly.api.Album
@@ -83,11 +71,8 @@ import com.lin.xmly.player.PlayerController
 import com.lin.xmly.update.UpdateCheckOverlay
 import com.lin.xmly.ui.AlbumScreen
 import com.lin.xmly.ui.CommentsScreen
-import com.lin.xmly.ui.CoverImage
-import com.lin.xmly.ui.GlassBar
 import com.lin.xmly.ui.HomeScreen
-import com.lin.xmly.ui.PlayPauseGlyph
-import com.lin.xmly.ui.SkipGlyph
+import com.lin.xmly.ui.PlaybackDock
 import com.lin.xmly.ui.pressClickable
 import com.lin.xmly.ui.AddToPlaylistOverlay
 import com.lin.xmly.ui.MineScreen
@@ -110,15 +95,9 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
-import top.yukonga.miuix.kmp.basic.Icon
 import top.yukonga.miuix.kmp.basic.Text
-import top.yukonga.miuix.kmp.blur.layerBackdrop
-import top.yukonga.miuix.kmp.blur.rememberLayerBackdrop
-import top.yukonga.miuix.kmp.icon.MiuixIcons
-import top.yukonga.miuix.kmp.icon.extended.ContactsCircle
-import top.yukonga.miuix.kmp.icon.extended.Favorites
-import top.yukonga.miuix.kmp.icon.extended.Home
 
 class MainActivity : ComponentActivity() {
     private lateinit var player: PlayerController
@@ -136,8 +115,7 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onStop() {
-        // 后台听书断点由 PlaybackService 存，界面 ticker 降频待命，
-        // 不再每秒写 Compose 状态（2026-12-26 耗电审计）。
+        // 后台停止界面轮询，播放服务仍会保存断点。
         if (::player.isInitialized) player.setUiActive(false)
         super.onStop()
     }
@@ -161,7 +139,7 @@ class MainActivity : ComponentActivity() {
         val themeStore = ThemeStore(this)
         val searchHistoryStore = SearchHistoryStore(this)
         val playlistStore = PlaylistStore(this)
-        val downloadStore = DownloadStore(this, qualityProvider = { settingsStore.quality })
+        val downloadStore = DownloadStore.get(this)
         val api = XimalayaApi(
             cookieProvider = { cookieStore.cookie },
             qualityProvider = { settingsStore.quality },
@@ -220,21 +198,8 @@ class MainActivity : ComponentActivity() {
         player.onTrackStarted = { track, albumTitle, cover ->
             historyStore.record(track, albumTitle, cover)
         }
-        var lastProgressSave = 0L
-        player.onProgress = { track, position ->
-            val now = System.currentTimeMillis()
-            // 服务已每 5 秒存断点，界面这份只作兜底，降到 15 秒，
-            // 避免两处同时解析/序列化整份历史 JSON 写 prefs。
-            if (now - lastProgressSave > 15_000) {
-                lastProgressSave = now
-                historyStore.updatePosition(track.id, position)
-            }
-            progressWriteback.onProgress(
-                track, player.currentAlbumTitle, player.currentCoverUrl, position,
-            )
-        }
+        // 播放中的周期写入统一由 PlaybackService 处理，避免两条路径重复写历史和上报。
         player.onPositionFlush = { track, position ->
-            lastProgressSave = System.currentTimeMillis()
             // 暂停/seek/切集同步落盘，覆盖更新杀进程不丢断点。
             // upsert：解析期间 flush 时记录可能还没建，不能丢。
             historyStore.upsertPosition(
@@ -248,6 +213,7 @@ class MainActivity : ComponentActivity() {
         // 冷启动恢复态位置对齐历史断点（resumePositionFor 刚接好）。
         player.applyRestoredBreakpoint()
         player.onCachedFileError = { track -> downloadStore.delete(track.id) }
+        player.onReadingSeek = downloadStore.transcripts::prioritize
         setContent {
             var themeMode by remember { mutableStateOf(themeStore.mode) }
             val dark = when (themeMode) {
@@ -342,29 +308,6 @@ private fun routeLabel(route: Route): String = when (route) {
 }
 
 @Composable
-private fun MiniProgressLine(player: PlayerController) {
-    val rawFraction = if (player.durationMs > 0) {
-        (player.positionMs.toFloat() / player.durationMs).coerceIn(0f, 1f)
-    } else 0f
-    // positionMs 每秒跳一次，进度线用 950ms 线性补间走平滑
-    val fraction by animateFloatAsState(
-        targetValue = rawFraction,
-        animationSpec = tween(950),
-        label = "miniProgress",
-    )
-    Box(
-        Modifier.fillMaxWidth().padding(horizontal = 4.dp)
-            .height(3.dp).clip(CircleShape)
-            .background(XmlyColors.ChipBg)
-    ) {
-        Box(
-            Modifier.fillMaxWidth(fraction).height(3.dp)
-                .clip(CircleShape).background(XmlyColors.Accent)
-        )
-    }
-}
-
-@Composable
 internal fun AppRoot(
     api: XimalayaApi, cookieStore: CookieStore, historyStore: HistoryStore, player: PlayerController,
     themeMode: ThemeMode = ThemeMode.SYSTEM,
@@ -380,12 +323,13 @@ internal fun AppRoot(
 ) {
     val scope = rememberCoroutineScope()
     var route by remember { mutableStateOf<Route>(Route.Home) }
+    val libraryState = androidx.compose.runtime.saveable.rememberSaveableStateHolder()
     var tab by remember { mutableIntStateOf(0) }
     // 反馈附带「出问题时所在页面」：记最后一个非设置页
     var feedbackPage by remember { mutableStateOf("首页") }
     val appContext = androidx.compose.ui.platform.LocalContext.current
     // 页面转场方向（Motion.kt）：跳转时先定方向再换 route，
-    // AnimatedContent 拿到新 route 时用对应 folmeSpring 播。
+    // AnimatedContent 按导航方向选用转场。
     var routeMotion by remember { mutableStateOf(RouteMotion.Fade) }
     fun navigate(to: Route, motion: RouteMotion) {
         routeMotion = motion
@@ -569,6 +513,7 @@ internal fun AppRoot(
     var audioQuality by remember {
         mutableStateOf(settingsStore?.quality ?: com.lin.xmly.data.AudioQuality.HIGH)
     }
+    var duckNotifications by remember { mutableStateOf(settingsStore?.duckNotifications ?: false) }
     var audioEffect by remember {
         mutableStateOf(
             settingsStore?.audioEffect ?: com.lin.xmly.data.AudioEffectPreset.OFF
@@ -691,10 +636,10 @@ internal fun AppRoot(
      * resolvePlayUrl 按账号权限解析，无权限/试听集自动跳过，
      * 不缓存试听片段。并发仍由 DownloadStore 限 2，完成后汇总一次。
      */
-    fun batchDownloadLoaded(albumTitle: String, cover: String?) {
+    fun batchDownloadLoaded(albumTitle: String, cover: String?, selected: Set<Long>) {
         val store = downloadStore ?: return
         if (batchDownloadBusy) return
-        val loaded = tracks.distinctBy { it.id }
+        val loaded = tracks.filter { it.id in selected }.distinctBy { it.id }
         val candidates = loaded.filterNot {
             store.isCached(it.id) || store.isDownloading(it.id)
         }
@@ -710,6 +655,7 @@ internal fun AppRoot(
         var remaining = candidates.size
         var succeeded = 0
         var unauthorized = 0
+        var full = 0
         var failed = 0
         var cancelled = 0
         candidates.forEach { track ->
@@ -720,6 +666,7 @@ internal fun AppRoot(
                     when {
                         ok -> succeeded++
                         error is kotlinx.coroutines.CancellationException -> cancelled++
+                        error is com.lin.xmly.data.CacheFull -> full++
                         com.lin.xmly.data.BatchCachePolicy.isUnauthorized(error) ->
                             unauthorized++
                         else -> failed++
@@ -729,6 +676,7 @@ internal fun AppRoot(
                         batchDownloadBusy = false
                         val parts = mutableListOf("批量缓存完成：成功 $succeeded 集")
                         if (unauthorized > 0) parts += "无权限跳过 $unauthorized 集"
+                        if (full > 0) parts += "缓存空间不足 $full 集"
                         if (failed > 0) parts += "失败 $failed 集"
                         if (cancelled > 0) parts += "取消 $cancelled 集"
                         showGlobalError(parts.joinToString("，"))
@@ -1470,7 +1418,7 @@ internal fun AppRoot(
             runCatching { api.albumTracksPage(album.id) }
                 .onSuccess { pageResult ->
                     if (generation != detailGeneration) return@onSuccess
-                    tracks = pageResult.tracks
+                    tracks = pageResult.tracks.distinctBy { it.id }
                     canLoadMoreTracks = pageResult.hasMore
                     if (pageResult.tracks.isEmpty()) {
                         detailMessage = "曲目列表为空，这个专辑可能已下架或需要登录后查看"
@@ -1500,9 +1448,14 @@ internal fun AppRoot(
     // 整体重组，首页/底栏跟着每秒重画（2026-12-26 性能审计）。
     androidx.compose.runtime.LaunchedEffect(player.currentTrack?.id, player.isPlaying) {
         if (player.currentTrack != null && player.isPlaying) {
-            while (true) {
-                delay(15_000)
-                refreshHistory()
+            player.uiVisible.collectLatest { visible ->
+                if (visible) {
+                    refreshHistory()
+                    while (true) {
+                        delay(15_000)
+                        refreshHistory()
+                    }
+                }
             }
         }
     }
@@ -1784,190 +1737,187 @@ internal fun AppRoot(
         }
     }
 
-    // 真 backdrop 玻璃：内容层被 layerBackdrop 捕获，浮动的迷你播放器/
-    // 底栏用 drawBackdrop 采样这层做实时模糊，滚动时透出底下内容。
-    // 捕获层内必须有不透明底色：父容器背景不在捕获范围内，透明区域
-    // 模糊后是深灰（真机底栏深灰大块+白卡白条的根源，2026-12-26）；
-    // 0.9.4 无 backgroundColor 参数，靠下面捕获层内的 background(Bg)。
-    val backdrop = rememberLayerBackdrop()
     val overlayDensity = androidx.compose.ui.platform.LocalDensity.current
     Box(Modifier.fillMaxSize().background(XmlyColors.Bg)) {
-        Box(Modifier.fillMaxSize().layerBackdrop(backdrop)) {
-          Box(Modifier.fillMaxSize().background(XmlyColors.Bg)) {
-           RouteTransition(targetState = route, motion = routeMotion,
-               modifier = Modifier.fillMaxSize()) { currentRoute ->
+        RouteTransition(targetState = route, motion = routeMotion,
+            modifier = Modifier.fillMaxSize()) { currentRoute ->
             when (val r = currentRoute) {
-                Route.Home -> HomeScreen(
-                    albums, homeLoading, homeMessage, { search(it) }, ::openAlbum,
-                    continueLabel = ((if (loggedIn) cloudHistory else emptyList())
-                        .firstOrNull()?.albumTitle
-                        ?: history.firstOrNull()?.albumTitle)
-                        ?.takeIf { it.isNotBlank() }?.take(8),
-                    onPlayAlbum = ::playAlbum,
-                    cloudHistory = if (loggedIn) cloudHistory else emptyList(),
-                    history = history,
-                    onPlayHistory = ::playHistoryTrack,
-                    keyword = homeKeyword,
-                    onKeywordChange = { value ->
-                        val wasBlank = homeKeyword.isBlank()
-                        homeKeyword = value
-                        if (value.isBlank() && !wasBlank) {
-                            selectChannel(homeChannel)
-                        }
-                    },
-                    channel = homeChannel,
-                    onChannelChange = ::selectChannel,
-                    channels = if (homeCategories.isEmpty()) {
-                        // 分类接口回来前的占位顺序（官网 orderNum），
-                        // 点了会等真分类回来再切，不按词搜索冒充。
-                        listOf("推荐", "有声书", "儿童", "相声评书", "音乐", "历史",
-                            "娱乐", "外语", "个人成长", "商业财经", "广播剧")
-                    } else {
-                        listOf("推荐") + homeCategories.map { it.title }
-                    },
-                    feedTitle = homeFeedTitle,
-                    searchHistory = searchHistory,
-                    onRemoveSearchHistory = { term ->
-                        searchHistoryStore?.let { searchHistory = it.remove(term) }
-                    },
-                    onClearSearchHistory = {
-                        searchHistory = searchHistoryStore?.clear() ?: emptyList()
-                    },
-                    bottomInset = bottomOverlayHeight,
-                    currentTrackId = player.currentTrack?.id,
-                    isPlaying = player.isPlaying,
-                    canLoadMore = homeHasMore,
-                    loadMoreLoading = homeLoadMoreLoading,
-                    onLoadMore = ::loadMoreHome,
-                )
-                Route.Subscriptions -> SubscriptionScreen(
-                    loggedIn = loggedIn,
-                    albums = if (loggedIn) subscriptions else emptyList(),
-                    loading = syncing,
-                    message = subscriptionMessage,
-                    onRefresh = { syncAccount() },
-                    onOpenAlbum = ::openAlbum,
-                    onGoMine = { tab = 2; navigate(Route.Mine, RouteMotion.TabForward) },
-                    bottomInset = bottomOverlayHeight,
-                )
-                Route.Mine -> MineScreen(
-                    loggedIn = loggedIn,
-                    profile = profile,
-                    uid = cookieStore.uid(),
-                    qrImageBase64 = qrSession?.imageBase64,
-                    qrMessage = qrMessage,
-                    qrExpired = qrExpired,
-                    onRefreshQr = ::refreshQr,
-                    cookieDraft = cookieDraft,
-                    onCookieDraftChange = { cookieDraft = it },
-                    onSaveCookie = {
-                        when {
-                            cookieValidating -> Unit
-                            cookieDraft.isBlank() -> mineMessage = "先粘贴 Cookie，或直接扫码登录"
-                            !CookieStore.looksValid(cookieDraft) ->
-                                mineMessage = "这段不像喜马拉雅登录 Cookie，请复制完整 Cookie，或扫码登录"
-                            else -> scope.launch {
-                                val generation = ++cookieValidationGeneration
-                                cookieValidating = true
-                                mineMessage = "正在验证登录…"
-                                val normalized = CookieStore.normalize(cookieDraft)
-                                val result = runCatching {
-                                    api.currentUserResult(normalized)
-                                }.getOrElse {
-                                    CurrentUserResult.Error(
-                                        it.message ?: "验证失败，检查网络后重试"
-                                    )
-                                }
-                                if (generation != cookieValidationGeneration) {
-                                    cookieValidating = false
-                                    return@launch
-                                }
-                                when (result) {
-                                    is CurrentUserResult.LoggedIn -> {
-                                        cookieDraft = ""
-                                        onLoginSuccess(
-                                            result.profile, normalized,
-                                            "登录成功，正在同步账号…",
+                Route.Home -> libraryState.SaveableStateProvider("home") {
+                    HomeScreen(
+                        albums, homeLoading, homeMessage, { search(it) }, ::openAlbum,
+                        searchResults = activeSearchKeyword.isNotBlank(),
+                        onPlayAlbum = ::playAlbum,
+                        cloudHistory = if (loggedIn) cloudHistory else emptyList(),
+                        history = history,
+                        onPlayHistory = ::playHistoryTrack,
+                        keyword = homeKeyword,
+                        onKeywordChange = { value ->
+                            val wasBlank = homeKeyword.isBlank()
+                            homeKeyword = value
+                            if (value.isBlank() && !wasBlank) {
+                                selectChannel(homeChannel)
+                            }
+                        },
+                        channel = homeChannel,
+                        onChannelChange = ::selectChannel,
+                        channels = if (homeCategories.isEmpty()) {
+                            // 分类接口回来前的占位顺序（官网 orderNum），
+                            // 点了会等真分类回来再切，不按词搜索冒充。
+                            listOf("推荐", "有声书", "儿童", "相声评书", "音乐", "历史",
+                                "娱乐", "外语", "个人成长", "商业财经", "广播剧")
+                        } else {
+                            listOf("推荐") + homeCategories.map { it.title }
+                        },
+                        feedTitle = homeFeedTitle,
+                        searchHistory = searchHistory,
+                        onRemoveSearchHistory = { term ->
+                            searchHistoryStore?.let { searchHistory = it.remove(term) }
+                        },
+                        onClearSearchHistory = {
+                            searchHistory = searchHistoryStore?.clear() ?: emptyList()
+                        },
+                        bottomInset = bottomOverlayHeight,
+                        currentTrackId = player.currentTrack?.id,
+                        isPlaying = player.isPlaying,
+                        canLoadMore = homeHasMore,
+                        loadMoreLoading = homeLoadMoreLoading,
+                        onLoadMore = ::loadMoreHome,
+                    )
+                }
+                Route.Subscriptions -> libraryState.SaveableStateProvider("subscriptions") {
+                    SubscriptionScreen(
+                        loggedIn = loggedIn,
+                        albums = if (loggedIn) subscriptions else emptyList(),
+                        loading = syncing,
+                        message = subscriptionMessage,
+                        onRefresh = { syncAccount() },
+                        onOpenAlbum = ::openAlbum,
+                        onGoMine = { tab = 2; navigate(Route.Mine, RouteMotion.TabForward) },
+                        bottomInset = bottomOverlayHeight,
+                    )
+                }
+                Route.Mine -> libraryState.SaveableStateProvider("mine") {
+                    MineScreen(
+                        loggedIn = loggedIn,
+                        profile = profile,
+                        uid = cookieStore.uid(),
+                        qrImageBase64 = qrSession?.imageBase64,
+                        qrMessage = qrMessage,
+                        qrExpired = qrExpired,
+                        onRefreshQr = ::refreshQr,
+                        cookieDraft = cookieDraft,
+                        onCookieDraftChange = { cookieDraft = it },
+                        onSaveCookie = {
+                            when {
+                                cookieValidating -> Unit
+                                cookieDraft.isBlank() -> mineMessage = "先粘贴 Cookie，或直接扫码登录"
+                                !CookieStore.looksValid(cookieDraft) ->
+                                    mineMessage = "这段不像喜马拉雅登录 Cookie，请复制完整 Cookie，或扫码登录"
+                                else -> scope.launch {
+                                    val generation = ++cookieValidationGeneration
+                                    cookieValidating = true
+                                    mineMessage = "正在验证登录…"
+                                    val normalized = CookieStore.normalize(cookieDraft)
+                                    val result = runCatching {
+                                        api.currentUserResult(normalized)
+                                    }.getOrElse {
+                                        CurrentUserResult.Error(
+                                            it.message ?: "验证失败，检查网络后重试"
                                         )
                                     }
-                                    is CurrentUserResult.Error ->
-                                        mineMessage = "验证失败：${result.message}"
-                                    CurrentUserResult.NotLoggedIn ->
-                                        mineMessage =
-                                            "Cookie 已失效或不完整，请重新复制，或扫码登录"
+                                    if (generation != cookieValidationGeneration) {
+                                        cookieValidating = false
+                                        return@launch
+                                    }
+                                    when (result) {
+                                        is CurrentUserResult.LoggedIn -> {
+                                            cookieDraft = ""
+                                            onLoginSuccess(
+                                                result.profile, normalized,
+                                                "登录成功，正在同步账号…",
+                                            )
+                                        }
+                                        is CurrentUserResult.Error ->
+                                            mineMessage = "验证失败：${result.message}"
+                                        CurrentUserResult.NotLoggedIn ->
+                                            mineMessage =
+                                                "Cookie 已失效或不完整，请重新复制，或扫码登录"
+                                    }
+                                    cookieValidating = false
                                 }
-                                cookieValidating = false
                             }
-                        }
-                    },
-                    onClearCookie = {
-                        syncGeneration++
-                        cookieValidationGeneration++
-                        cookieValidating = false
-                        syncing = false
-                        cookieStore.clear()
-                        loggedIn = false
-                        profile = null
-                        // 订阅/喜欢/关注/云端历史/推荐缓存全清，
-                        // 再拉匿名推荐，订阅页不显示旧账号。
-                        clearAccountData()
-                        mineMessage = "已退出登录"
-                        refreshQr()
-                        loadHomeFeed()
-                    },
-                    onSync = { syncAccount() },
-                    syncing = syncing,
-                    subscriptions = if (loggedIn) subscriptions else emptyList(),
-                    likedTracks = if (loggedIn) likedTracks else emptyList(),
-                    following = if (loggedIn) following else emptyList(),
-                    history = history,
-                    cloudHistory = if (loggedIn) cloudHistory else emptyList(),
-                    cloudHistoryMessage = cloudHistoryMessage,
-                    onOpenAlbum = ::openAlbum,
-                    onPlayTrack = ::playHistoryTrack,
-                    onClearHistory = {
-                        historyStore.clear()
-                        player.clearRestoredQueue()
-                        refreshHistory()
-                        mineMessage = "本机收听历史已清空"
-                    },
-                    message = mineMessage,
-                    themeMode = themeMode,
-                    onThemeMode = onThemeMode,
-                    downloads = downloadStore?.items ?: emptyList(),
-                    downloadsTotalBytes = downloadStore?.totalBytes() ?: 0,
-                    downloadError = downloadStore?.lastError,
-                    onPlayCached = { item ->
-                        playTrackInAlbum(item.track, item.albumTitle, item.coverUrl)
-                        refreshHistory()
-                    },
-                    onDeleteCached = { downloadStore?.delete(it.track.id) },
-                    onClearDownloads = { downloadStore?.clearAll() },
-                    onOpenSettings = { navigate(Route.Settings, RouteMotion.Push) },
-                    onOpenSubscriptions = {
-                        tab = 1
-                        navigate(Route.Subscriptions, RouteMotion.TabBack)
-                    },
-                    onSearchAnchor = { anchor ->
-                        homeKeyword = anchor.nickname
-                        homeChannel = -1
-                        tab = 0
-                        navigate(Route.Home, RouteMotion.TabBack)
-                        search(anchor.nickname, recordHistory = false)
-                    },
-                    playlists = playlists,
-                    onOpenPlaylist = { playlist ->
-                        refreshPlaylists()
-                        navigate(Route.PlaylistDetail(playlist.id), RouteMotion.Push)
-                    },
-                    onCreatePlaylist = { name ->
-                        if (playlistStore?.create(name) == null) {
-                            mineMessage = "播放列表最多 50 个，先删掉不用的"
-                        }
-                        refreshPlaylists()
-                    },
-                    bottomInset = bottomOverlayHeight,
-                )
+                        },
+                        onClearCookie = {
+                            syncGeneration++
+                            cookieValidationGeneration++
+                            cookieValidating = false
+                            syncing = false
+                            cookieStore.clear()
+                            loggedIn = false
+                            profile = null
+                            // 订阅/喜欢/关注/云端历史/推荐缓存全清，
+                            // 再拉匿名推荐，订阅页不显示旧账号。
+                            clearAccountData()
+                            mineMessage = "已退出登录"
+                            refreshQr()
+                            loadHomeFeed()
+                        },
+                        onSync = { syncAccount() },
+                        syncing = syncing,
+                        subscriptions = if (loggedIn) subscriptions else emptyList(),
+                        likedTracks = if (loggedIn) likedTracks else emptyList(),
+                        following = if (loggedIn) following else emptyList(),
+                        history = history,
+                        cloudHistory = if (loggedIn) cloudHistory else emptyList(),
+                        cloudHistoryMessage = cloudHistoryMessage,
+                        onOpenAlbum = ::openAlbum,
+                        onPlayTrack = ::playHistoryTrack,
+                        onClearHistory = {
+                            historyStore.clear()
+                            player.clearRestoredQueue()
+                            refreshHistory()
+                            mineMessage = "本机收听历史已清空"
+                        },
+                        message = mineMessage,
+                        themeMode = themeMode,
+                        onThemeMode = onThemeMode,
+                        downloads = downloadStore?.items ?: emptyList(),
+                        downloadsTotalBytes = downloadStore?.totalBytes() ?: 0,
+                        downloadError = downloadStore?.lastError,
+                        onPlayCached = { item ->
+                            playTrackInAlbum(item.track, item.albumTitle, item.coverUrl)
+                            refreshHistory()
+                        },
+                        onDeleteCached = { downloadStore?.delete(it.track.id) },
+                        onClearDownloads = { downloadStore?.clearAll() },
+                        keepText = downloadStore?.transcripts?.options?.keepText ?: true,
+                        onOpenSettings = { navigate(Route.Settings, RouteMotion.Push) },
+                        onOpenSubscriptions = {
+                            tab = 1
+                            navigate(Route.Subscriptions, RouteMotion.TabBack)
+                        },
+                        onSearchAnchor = { anchor ->
+                            libraryState.removeState("home")
+                            homeKeyword = anchor.nickname
+                            homeChannel = -1
+                            tab = 0
+                            navigate(Route.Home, RouteMotion.TabBack)
+                            search(anchor.nickname, recordHistory = false)
+                        },
+                        playlists = playlists,
+                        onOpenPlaylist = { playlist ->
+                            refreshPlaylists()
+                            navigate(Route.PlaylistDetail(playlist.id), RouteMotion.Push)
+                        },
+                        onCreatePlaylist = { name ->
+                            if (playlistStore?.create(name) == null) {
+                                mineMessage = "播放列表最多 50 个，先删掉不用的"
+                            }
+                            refreshPlaylists()
+                        },
+                        bottomInset = bottomOverlayHeight,
+                    )
+                }
                 is Route.AlbumDetail -> AlbumScreen(
                     album = detailAlbum ?: r.album,
                     tracks = tracks,
@@ -1992,9 +1942,9 @@ internal fun AppRoot(
                         val a = detailAlbum ?: r.album
                         toggleDownload(track, a.title, a.coverUrl)
                     },
-                    onBatchDownload = {
+                    onBatchDownload = { selected ->
                         val a = detailAlbum ?: r.album
-                        batchDownloadLoaded(a.title, a.coverUrl)
+                        batchDownloadLoaded(a.title, a.coverUrl, selected)
                     },
                     batchDownloadBusy = batchDownloadBusy,
                     onOpenComments = {
@@ -2006,13 +1956,12 @@ internal fun AppRoot(
                         openAddToPlaylist(track, a.title, a.coverUrl)
                     },
                     bottomInset = bottomOverlayHeight,
-                    // 专辑页在 layerBackdrop 捕获层内，页内控件不能再
-                    // drawBackdrop 同一层（自引用递归绘制，真机闪退，
-                    // 2026-12-29 用户反馈播放页点节目列表闪退）。
                     onRetryTracks = { openAlbum(detailAlbum ?: r.album, r.returnTo) },
                 )
                 is Route.Player -> PlayerScreen(
                     player,
+                    downloads = downloadStore,
+                    resolveReadingUrl = { track -> api.resolvePlayUrl(track) },
                     onBack = { navigate(r.returnTo, RouteMotion.PlayerCollapse) },
                     onOpenComments = player.currentTrack?.let { track ->
                         { openComments(track.title, null, track.id, r) }
@@ -2074,10 +2023,18 @@ internal fun AppRoot(
                         },
                 )
                 Route.Settings -> SettingsScreen(
+                    downloadStore = downloadStore,
+                    transcripts = downloadStore?.transcripts,
                     themeMode = themeMode,
                     onThemeMode = onThemeMode,
                     quality = audioQuality,
                     onQuality = { audioQuality = it; settingsStore?.quality = it },
+                    duckNotifications = duckNotifications,
+                    onDuckNotifications = { enabled ->
+                        settingsStore?.duckNotifications = enabled
+                        duckNotifications = enabled
+                        com.lin.xmly.player.PlayerQueueBridge.applyNotificationFocus?.invoke(enabled)
+                    },
                     audioEffect = audioEffect,
                     onAudioEffect = {
                         audioEffect = it
@@ -2212,177 +2169,30 @@ internal fun AppRoot(
                     }
                 }
             }
-           }
-          }
         }
 
         AnimatedVisibility(
             visible = route !is Route.Player,
             modifier = Modifier.align(Alignment.BottomCenter),
-            enter = slideInVertically(XmlyMotion.playerExpand()) { it } +
-                fadeIn(XmlyMotion.fadeInSpec()),
-            exit = slideOutVertically(XmlyMotion.playerExpand()) { it } +
-                fadeOut(XmlyMotion.fadeOutSpec()),
+            enter = slideInVertically(XmlyMotion.fadeInSpec(215)) { it } + fadeIn(XmlyMotion.fadeInSpec(160)),
+            exit = slideOutVertically(XmlyMotion.fadeOutSpec(160)) { it } + fadeOut(XmlyMotion.fadeOutSpec(130)),
         ) {
-            Column(
-                modifier = Modifier
-                    // onSizeChanged 必须在最外层：旧版在 navigationBarsPadding
-                    // 内侧量高，量不到导航栏 inset，各页底部留白少一截，
-                    // 最后一项被浮层+导航栏盖住。外层量高含 inset 与内边距。
-                    .onSizeChanged {
-                        bottomOverlayHeight =
-                            with(overlayDensity) { it.height.toDp() } + 10.dp
-                    }
-                    .navigationBarsPadding()
-                    .padding(horizontal = 14.dp, vertical = 10.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                // 迷你播放器（真玻璃 + 底部进度线）：首次出现从底栏上方升起展开
-                AnimatedVisibility(
-                    visible = player.currentTrack != null,
-                    enter = expandVertically(XmlyMotion.entrance()) +
-                        slideInVertically(XmlyMotion.entrance()) { it / 2 } +
-                        fadeIn(XmlyMotion.fadeInSpec()),
-                    exit = shrinkVertically(XmlyMotion.pop()) + fadeOut(XmlyMotion.fadeOutSpec()),
-                ) {
-                player.currentTrack?.let { track ->
-                    GlassBar(Modifier.fillMaxWidth(), backdrop = backdrop, contentPadding = 10.dp) {
-                        Column {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                modifier = Modifier.pressClickable(scale = 0.99f) {
-                                    navigate(Route.Player(route), RouteMotion.PlayerExpand)
-                                },
-                            ) {
-                                CoverImage(player.currentCoverUrl, Modifier.size(46.dp), corner = XmlyRadius.MiniCover)
-                                Spacer(Modifier.width(12.dp))
-                                Column(Modifier.weight(1f)) {
-                                    Text(track.title, fontSize = 15.sp, fontWeight = FontWeight.SemiBold,
-                                        color = XmlyColors.TextPrimary, maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis)
-                                    Spacer(Modifier.height(2.dp))
-                                    Text(
-                                        if (!player.playWhenReady && player.positionMs > 5000)
-                                            "上次听到 ${com.lin.xmly.ui.formatMs(player.positionMs)} · 继续播放"
-                                        else player.currentAlbumTitle,
-                                        fontSize = 12.5.sp,
-                                        color = XmlyColors.TextSecondary, maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis)
-                                }
-                                Spacer(Modifier.width(10.dp))
-                                Box(
-                                    modifier = Modifier.size(44.dp)
-                                        .shadow(10.dp, CircleShape, clip = false,
-                                            ambientColor = XmlyColors.Shadow.copy(alpha = 0.22f),
-                                            spotColor = XmlyColors.Shadow.copy(alpha = 0.28f))
-                                        .clip(CircleShape)
-                                        .background(XmlyColors.InverseBg)
-                                        .pressClickable(scale = 0.92f) { player.toggle() },
-                                    contentAlignment = Alignment.Center,
-                                ) {
-                                    PlayPauseGlyph(player.playWhenReady, XmlyColors.InverseFg, size = 19.dp)
-                                }
-                                Spacer(Modifier.width(4.dp))
-                                Box(
-                                    modifier = Modifier.size(44.dp)
-                                        .graphicsLayer {
-                                            alpha = if (
-                                                player.hasNext || player.queueContextLoading ||
-                                                player.queueHasMore
-                                            ) 1f else 0.28f
-                                        }
-                                        .pressClickable(scale = 0.92f) { player.playNext() },
-                                    contentAlignment = Alignment.Center,
-                                ) {
-                                    SkipGlyph(next = true, color = XmlyColors.TextPrimary, size = 25.dp)
-                                }
-                            }
-                            Spacer(Modifier.height(9.dp))
-                            // 进度线单独成组合：positionMs 每秒变化只重组
-                            // 这条线，不拖整个 AppRoot/首页跟着重画。
-                            MiniProgressLine(player)
-                        }
-                    }
+            PlaybackDock(player, tab, Modifier.onSizeChanged {
+                bottomOverlayHeight = with(overlayDensity) { it.height.toDp() } + 12.dp
+            }, onPlayer = { navigate(Route.Player(route), RouteMotion.PlayerExpand) }) { i ->
+                val motion = when {
+                    i > tab -> RouteMotion.TabForward
+                    i < tab -> RouteMotion.TabBack
+                    else -> RouteMotion.Fade
                 }
-                }
-                // 浮动玻璃底栏
-                GlassBar(Modifier.fillMaxWidth(), backdrop = backdrop, contentPadding = 8.dp) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceEvenly,
-                    ) {
-                        val tabs = listOf(
-                            MiuixIcons.Regular.Home to "首页",
-                            MiuixIcons.Regular.Favorites to "订阅",
-                            MiuixIcons.Regular.ContactsCircle to "我的",
-                        )
-                        tabs.forEachIndexed { i, (icon, label) ->
-                            val selected = tab == i
-                            // 选中胶囊颜色渐变 + 图标 folmeSpring 弹跳落位
-                            val pillColor by animateColorAsState(
-                                targetValue = if (selected) XmlyColors.AccentSoft else Color.Transparent,
-                                animationSpec = XmlyMotion.fadeInSpec(220),
-                                label = "tabPill",
-                            )
-                            val iconScale = remember(i) { Animatable(1f) }
-                            androidx.compose.runtime.LaunchedEffect(selected) {
-                                if (selected) {
-                                    iconScale.snapTo(0.80f)
-                                    iconScale.animateTo(1f, XmlyMotion.tab())
-                                }
-                            }
-                            val tintColor by animateColorAsState(
-                                targetValue = if (selected) XmlyColors.Accent else XmlyColors.TextSecondary,
-                                animationSpec = XmlyMotion.fadeInSpec(220),
-                                label = "tabTint",
-                            )
-                            Column(
-                                horizontalAlignment = Alignment.CenterHorizontally,
-                                modifier = Modifier
-                                    .clip(CircleShape)
-                                    .background(pillColor)
-                                    .pressClickable(scale = 0.94f) {
-                                        val motion = when {
-                                            i > tab -> RouteMotion.TabForward
-                                            i < tab -> RouteMotion.TabBack
-                                            else -> RouteMotion.Fade
-                                        }
-                                        tab = i
-                                        navigate(
-                                            when (i) {
-                                                1 -> Route.Subscriptions
-                                                2 -> Route.Mine
-                                                else -> Route.Home
-                                            },
-                                            motion,
-                                        )
-                                        if (i == 1 && loggedIn && !syncing) {
-                                            syncAccount(showMessage = false)
-                                        }
-                                        if (i == 2) {
-                                            refreshHistory()
-                                            if (loggedIn && !syncing) syncAccount(showMessage = false)
-                                        }
-                                    }
-                                    .padding(horizontal = 24.dp, vertical = 6.dp),
-                            ) {
-                                Icon(
-                                    imageVector = icon,
-                                    contentDescription = label,
-                                    tint = tintColor,
-                                    modifier = Modifier.size(23.dp).graphicsLayer {
-                                        scaleX = iconScale.value
-                                        scaleY = iconScale.value
-                                    },
-                                )
-                                Spacer(Modifier.height(2.dp))
-                                Text(label, fontSize = 11.5.sp,
-                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                                    color = tintColor)
-                            }
-                        }
-                    }
-                }
+                tab = i
+                navigate(when (i) {
+                    1 -> Route.Subscriptions
+                    2 -> Route.Mine
+                    else -> Route.Home
+                }, motion)
+                if (i == 2) refreshHistory()
+                if (i != 0 && loggedIn && !syncing) syncAccount(showMessage = false)
             }
         }
 
@@ -2435,7 +2245,7 @@ internal fun AppRoot(
             modifier = Modifier.align(Alignment.TopCenter),
             enter = slideInVertically(XmlyMotion.entrance()) { -it } +
                 fadeIn(XmlyMotion.fadeInSpec()),
-            exit = slideOutVertically(XmlyMotion.pop()) { -it } +
+            exit = slideOutVertically(XmlyMotion.fadeOutSpec(160)) { -it } +
                 fadeOut(XmlyMotion.fadeOutSpec()),
         ) {
             Box(

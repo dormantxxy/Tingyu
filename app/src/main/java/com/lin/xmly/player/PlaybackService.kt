@@ -25,6 +25,7 @@ import com.lin.xmly.api.Track
 import com.lin.xmly.api.XimalayaApi
 import com.lin.xmly.data.CookieStore
 import com.lin.xmly.data.DownloadStore
+import com.lin.xmly.transcript.TranscriptStore
 import com.lin.xmly.data.HistoryStore
 import com.lin.xmly.data.PlaybackPrefs
 import com.lin.xmly.data.ProgressWritebackManager
@@ -56,6 +57,7 @@ class PlaybackService : MediaSessionService() {
     /** 已跳过片尾的集，防止 5 秒轮询重复触发切集。 */
     private var outroSkippedTrackId: Long? = null
     private val historyStore by lazy { HistoryStore(this) }
+    private val downloadStore by lazy { DownloadStore.get(this) }
     private val queueStore by lazy { QueueStore(this) }
     // 进度回写（默认开）：后台播放时界面不在，服务这份保存也要能回写，
     // 否则划掉界面听一晚上官方端还是旧进度。关时管理器直接不入队。
@@ -185,6 +187,7 @@ class PlaybackService : MediaSessionService() {
         val item = player.currentMediaItem ?: return
         val trackId = item.mediaId.toLongOrNull() ?: return
         val position = player.currentPosition.coerceAtLeast(0)
+        if (player.isPlaying) TranscriptStore.playbackProgress(trackId, position)
         val metadata = item.mediaMetadata
         val albumTitle = metadata.albumTitle?.toString().orEmpty()
         val cover = metadata.artworkUri?.toString()
@@ -219,6 +222,13 @@ class PlaybackService : MediaSessionService() {
         else progressWriteback.onProgress(track, albumTitle, cover, position)
     }
 
+    // Media3 pauses speech for MAY_DUCK. Music mode permits ducking while
+    // retaining focus handling for calls, full loss and headphone removal.
+    private fun playbackAttributes(duck: Boolean) = AudioAttributes.Builder()
+        .setUsage(C.USAGE_MEDIA)
+        .setContentType(if (duck) C.AUDIO_CONTENT_TYPE_MUSIC else C.AUDIO_CONTENT_TYPE_SPEECH)
+        .build()
+
     override fun onCreate() {
         super.onCreate()
         // 通知/超级岛切集在 UI 不在时走服务兜底（桥优先）。
@@ -237,10 +247,7 @@ class PlaybackService : MediaSessionService() {
         val exoPlayer = ExoPlayer.Builder(this)
             .setHandleAudioBecomingNoisy(true)
             .setAudioAttributes(
-                AudioAttributes.Builder()
-                    .setUsage(C.USAGE_MEDIA)
-                    .setContentType(C.AUDIO_CONTENT_TYPE_SPEECH)
-                    .build(),
+                playbackAttributes(SettingsStore(this).duckNotifications),
                 true, // 抢/让音频焦点：来电、其他 App 播放时自动暂停或压低
             )
             .setWakeMode(C.WAKE_MODE_NETWORK)
@@ -248,6 +255,9 @@ class PlaybackService : MediaSessionService() {
             .setSeekForwardIncrementMs(15_000)
             .build()
         this.exoPlayer = exoPlayer
+        PlayerQueueBridge.applyNotificationFocus = { enabled ->
+            exoPlayer.setAudioAttributes(playbackAttributes(enabled), true)
+        }
         // 音效预设挂 audioSession，设置页切换经桥即时生效。
         audioEffects = AudioEffectController { exoPlayer.audioSessionId }.also {
             it.apply(SettingsStore(this).audioEffect)
@@ -258,8 +268,18 @@ class PlaybackService : MediaSessionService() {
         // 倍速冷启动恢复，服务先起播时也不是 1.0。
         exoPlayer.setPlaybackSpeed(PlaybackPrefs.loadSpeed(this))
         exoPlayer.addListener(object : Player.Listener {
+            override fun onPositionDiscontinuity(
+                oldPosition: Player.PositionInfo, newPosition: Player.PositionInfo, reason: Int,
+            ) {
+                if (reason != Player.DISCONTINUITY_REASON_SEEK) return
+                val id = newPosition.mediaItem?.mediaId?.toLongOrNull() ?: return
+                // A seek back into the episode invalidates a pending outro skip.
+                if (id == outroSkippedTrackId) outroSkippedTrackId = null
+                TranscriptStore.playbackProgress(id, newPosition.positionMs, seek = true)
+            }
             override fun onIsPlayingChanged(isPlaying: Boolean) {
                 if (isPlaying) {
+                    downloadStore.playbackChanged(exoPlayer.currentMediaItem?.mediaId?.toLongOrNull())
                     // 起播强制重挂音效：session 就绪后确保真生效
                     audioEffects?.apply(SettingsStore(this@PlaybackService).audioEffect, force = true)
                     startProgressSaver()
@@ -279,6 +299,13 @@ class PlaybackService : MediaSessionService() {
                 }
             }
             override fun onMediaItemTransition(mediaItem: androidx.media3.common.MediaItem?, reason: Int) {
+                val id = mediaItem?.mediaId?.toLongOrNull()
+                downloadStore.playbackChanged(id)
+                val skipped = outroSkippedTrackId
+                if (skipped != null && id != skipped) {
+                    outroSkippedTrackId = null
+                    if (id != null) downloadStore.listenedToEnd(skipped)
+                }
                 // 本地缓存播放不需要 Wi-Fi 锁，只保 CPU；在线播放才
                 // WAKE_MODE_NETWORK（CPU + Wi-Fi），避免离线听书也
                 // 把 Wi-Fi 一直唤醒（2026-12-26 耗电审计）。
@@ -296,6 +323,11 @@ class PlaybackService : MediaSessionService() {
                 if (state == Player.STATE_ENDED) {
                     stopProgressSaver()
                     persistPosition(durable = true)
+                    exoPlayer.currentMediaItem?.mediaId?.toLongOrNull()?.let { id ->
+                        downloadStore.playbackChanged(null)
+                        if (outroSkippedTrackId == id) outroSkippedTrackId = null
+                        downloadStore.listenedToEnd(id)
+                    }
                     // UI 还在时 PlayerController 监听器接下一集；UI 已被
                     // 回收/划掉时桥为空，服务按落盘队列快照自己接，
                     // 否则后台播完一集就停（「无法下一曲」）。
@@ -449,9 +481,6 @@ class PlaybackService : MediaSessionService() {
         serviceScope.launch {
             try {
                 val settings = SettingsStore(this@PlaybackService)
-                val downloadStore = DownloadStore(
-                    this@PlaybackService, qualityProvider = { settings.quality },
-                )
                 if (deleteLocalCache) downloadStore.delete(track.id)
                 val api = XimalayaApi(
                     cookieProvider = { CookieStore(this@PlaybackService).cookie },
@@ -592,9 +621,6 @@ class PlaybackService : MediaSessionService() {
                 }
                 val settings = SettingsStore(this@PlaybackService)
                 val cookieStore = CookieStore(this@PlaybackService)
-                val downloadStore = DownloadStore(
-                    this@PlaybackService, qualityProvider = { settings.quality },
-                )
                 val api = XimalayaApi(
                     cookieProvider = { cookieStore.cookie },
                     qualityProvider = { settings.quality },
@@ -651,6 +677,7 @@ class PlaybackService : MediaSessionService() {
     }
 
     override fun onDestroy() {
+        PlayerQueueBridge.applyNotificationFocus = null
         PlayerQueueBridge.applyAudioEffect = null
         audioEffects?.release()
         audioEffects = null
@@ -658,6 +685,7 @@ class PlaybackService : MediaSessionService() {
         PlayerQueueBridge.onPrevFallback = null
         PlayerQueueBridge.canNextFallback = null
         PlayerQueueBridge.canPrevFallback = null
+        downloadStore.playbackChanged(null)
         serviceScope.cancel()
         handler.removeCallbacks(saveProgress)
         handler.removeCallbacks(sleepPause)
@@ -688,6 +716,7 @@ object PlayerQueueBridge {
     @Volatile var canPrevFallback: (() -> Boolean)? = null
     /** 设置页切换音效预设后通知服务即时套用到当前播放。 */
     @Volatile var applyAudioEffect: (() -> Unit)? = null
+    @Volatile var applyNotificationFocus: ((Boolean) -> Unit)? = null
 }
 
 /**

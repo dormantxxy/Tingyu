@@ -80,7 +80,9 @@ import java.net.URL
  * 着色器会失败，真机正常。测试时置 true 走半透明降级玻璃，
  * 布局/文字/底栏亮度照常可查；生产默认 false 用真 backdrop。
  */
-internal var forceGlassFallback = false
+// 官方模拟器的图形后端可能将模糊层渲染为横向亮条，遮住底栏文字。
+internal var forceGlassFallback = android.os.Build.HARDWARE == "ranchu" ||
+    android.os.Build.HARDWARE == "goldfish"
 
 /**
  * 按压回弹：HyperOS 式轻缩放（0.97）+ 弹簧，不用系统水波纹。
@@ -93,7 +95,7 @@ fun Modifier.pressClickable(scale: Float = 0.97f, onClick: () -> Unit): Modifier
     val pressed by interaction.collectIsPressedAsState()
     val s by animateFloatAsState(
         targetValue = if (pressed) scale else 1f,
-        animationSpec = XmlyMotion.press(),
+        animationSpec = if (pressed) XmlyMotion.fadeInSpec(80) else XmlyMotion.press(),
         label = "pressScale",
     )
     val lastClickAtMs = remember { mutableLongStateOf(0L) }
@@ -101,8 +103,8 @@ fun Modifier.pressClickable(scale: Float = 0.97f, onClick: () -> Unit): Modifier
     return this
         .graphicsLayer { scaleX = s; scaleY = s }
         .clickable(interactionSource = interaction, indication = null) {
-            val now = System.currentTimeMillis()
-            if (now - lastClickAtMs.longValue < 300L) return@clickable
+            val now = android.os.SystemClock.elapsedRealtime()
+            if (lastClickAtMs.longValue != 0L && now - lastClickAtMs.longValue < 300L) return@clickable
             lastClickAtMs.longValue = now
             currentOnClick()
         }
@@ -232,7 +234,10 @@ private fun fetchCoverBitmap(url: String, bucketPx: Int): Bitmap? {
 }
 
 @Composable
-fun CoverImage(url: String?, modifier: Modifier = Modifier, corner: Dp = XmlyRadius.CoverSmall, placeholderIconSize: Dp = 26.dp) {
+fun CoverImage(
+    url: String?, modifier: Modifier = Modifier, corner: Dp = XmlyRadius.CoverSmall,
+    placeholderIconSize: Dp = 26.dp, onBitmap: ((Bitmap?) -> Unit)? = null,
+) {
     val cleanUrl = url?.trim()?.takeIf { it.startsWith("http") }
     // 先量到真实显示尺寸再定解码档；划走回来时 remember 重建，
     // 同步命中缓存直接显示，不闪占位、不重走网络。
@@ -240,6 +245,7 @@ fun CoverImage(url: String?, modifier: Modifier = Modifier, corner: Dp = XmlyRad
     // 同步垫底：缓存里有任一档先显示，尺寸定档后再按需补大档
     val initialCached = remember(cleanUrl) { cleanUrl?.let { cachedBitmap(it, 192) } }
     var bitmap by remember(cleanUrl) { mutableStateOf(initialCached) }
+    if (onBitmap != null) LaunchedEffect(cleanUrl, bitmap) { onBitmap(bitmap) }
     LaunchedEffect(cleanUrl, bucketPx) {
         if (cleanUrl != null && bucketPx > 0) {
             cachedBitmap(cleanUrl, bucketPx)?.let { bitmap = it }
@@ -273,18 +279,15 @@ fun CoverImage(url: String?, modifier: Modifier = Modifier, corner: Dp = XmlyRad
         if (bmp != null) {
             // 真封面首次到达时淡入；缓存命中（划走回来）直接满透明度，
             // 不重播淡入装成重新加载
-            val coverAlpha = remember(cleanUrl) {
-                Animatable(if (initialCached != null) 1f else 0f)
-            }
-            LaunchedEffect(cleanUrl) { coverAlpha.animateTo(1f, XmlyMotion.fadeInSpec(320)) }
+            val reveal = if (initialCached == null) {
+                val opacity = remember(cleanUrl) { Animatable(0f) }
+                LaunchedEffect(cleanUrl) { opacity.animateTo(1f, XmlyMotion.fadeInSpec(160)) }
+                Modifier.graphicsLayer { alpha = opacity.value }
+            } else Modifier
             Image(
-                bitmap = bmp.asImageBitmap(),
+                bitmap = remember(bmp) { bmp.asImageBitmap() },
                 contentDescription = null,
-                modifier = Modifier.fillMaxSize().graphicsLayer {
-                    alpha = coverAlpha.value
-                    val cs = 1.04f - 0.04f * coverAlpha.value
-                    scaleX = cs; scaleY = cs
-                },
+                modifier = Modifier.fillMaxSize().then(reveal),
                 contentScale = ContentScale.Crop,
             )
         } else {
@@ -310,65 +313,11 @@ fun CoverImage(url: String?, modifier: Modifier = Modifier, corner: Dp = XmlyRad
     }
 }
 
-/**
- * 玻璃浮层（v2 真 backdrop）：
- * [backdrop] 非空时用 miuix-blur drawBackdrop——底下滚动内容被实时
- * 捕获、模糊（24dp）、白色混色提亮、饱和微增，再叠 BloomStroke
- * 高光描边；为空时降级半透明 + 高光描边（搜索框等内容层内元素）。
- */
-@Composable
-fun GlassBar(
-    modifier: Modifier = Modifier,
-    backdrop: LayerBackdrop? = null,
-    corner: Dp = XmlyRadius.Glass,
-    contentPadding: Dp = 14.dp,
-    content: @Composable () -> Unit,
-) {
-    val shape = RoundedCornerShape(corner)
-    val density = LocalDensity.current.density
-    val colors = BlurDefaults.blurColors(
-        blendColors = listOf(BlendColorEntry(XmlyColors.GlassTint)),
-        brightness = 0.04f,
-        saturation = 1.18f,
-    )
-    val glassModifier = if (backdrop != null && !forceGlassFallback) {
-        Modifier.drawBackdrop(
-            backdrop = backdrop,
-            shape = { shape },
-            effects = {
-                blur(24f * density) // miuix-blur 半径是像素，不是 dp
-                blendColors(colors)
-            },
-            highlight = { Highlight.GlassStrokeMiddleLight },
-        )
-    } else {
-        Modifier
-            .clip(shape)
-            .background(XmlyColors.GlassFallback)
-            .border(0.8.dp, XmlyColors.GlassBorder, shape)
-    }
-    Box(
-        modifier = modifier
-            .shadow(
-                elevation = 14.dp,
-                shape = shape,
-                clip = false,
-                ambientColor = XmlyColors.Shadow.copy(alpha = 0.16f),
-                spotColor = XmlyColors.Shadow.copy(alpha = 0.22f),
-            )
-            .then(glassModifier)
-            // 安全提亮层：即使 backdrop 捕获异常（透明层模糊成深灰），
-            // 玻璃也永远是浅色，不再出现深灰大块盖住图标文字。
-            .background(XmlyColors.GlassSafety, shape)
-            .padding(horizontal = contentPadding, vertical = 8.dp)
-    ) { content() }
-}
-
 /** 玻璃圆钮（返回/收起等浮在内容上的小按钮）。 */
 @Composable
 fun GlassCircleButton(
     backdrop: LayerBackdrop? = null,
-    size: Dp = 40.dp,
+    size: Dp = 44.dp,
     onClick: () -> Unit,
     content: @Composable () -> Unit,
 ) {
@@ -407,14 +356,10 @@ fun GlassCircleButton(
 }
 
 @Composable
-fun AlbumRow(album: Album, entranceIndex: Int = 0, onClick: () -> Unit) {
+fun AlbumRow(album: Album, onClick: () -> Unit) {
     Row(
         modifier = Modifier
-            .entrance(entranceIndex, key = album.id)
             .fillMaxWidth()
-            .shadow(6.dp, RoundedCornerShape(XmlyRadius.Row), clip = false,
-                ambientColor = XmlyColors.Shadow.copy(alpha = 0.05f),
-                spotColor = XmlyColors.Shadow.copy(alpha = 0.08f))
             .clip(RoundedCornerShape(XmlyRadius.Row))
             .background(XmlyColors.Card)
             .border(0.5.dp, XmlyColors.CardBorder, RoundedCornerShape(XmlyRadius.Row))
@@ -468,13 +413,10 @@ fun ChannelPill(text: String, selected: Boolean, iconKind: Int = -1, onClick: ()
     )
     Row(
         modifier = Modifier
-            .shadow(if (selected) 8.dp else 0.dp, CircleShape, clip = false,
-                ambientColor = XmlyColors.Shadow.copy(alpha = 0.18f),
-                spotColor = XmlyColors.Shadow.copy(alpha = 0.22f))
             .clip(CircleShape)
             .background(bgColor)
             .pressClickable(scale = 0.94f, onClick = onClick)
-            .padding(horizontal = 15.dp, vertical = 9.dp),
+            .padding(horizontal = 14.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         if (iconKind >= 0) {
@@ -560,38 +502,43 @@ private fun ChannelGlyph(kind: Int, color: Color) {
  * 点按/横拖都 seek。波形只是进度可视化，不冒充真实音频波形数据。
  */
 @Composable
-fun WaveformProgress(fraction: Float, onSeekFraction: (Float) -> Unit) {
-    // 进度每秒一跳，波形已播界用 950ms 线性补间平滑推进；
-    // 横拖时先预览目标位置，松手才真正 seek，避免拖动中 seek 风暴。
+fun WaveformProgress(
+    fraction: Float,
+    unplayed: Color,
+    onPreview: (Float?) -> Unit,
+    onSeekFraction: (Float) -> Unit,
+) {
+    // Only the number of colored bars is visible. Avoid drawing 950 ms of
+    // identical frames between ticks. Drag previews still update immediately.
     var dragFraction by remember { mutableStateOf<Float?>(null) }
-    val smoothFraction by animateFloatAsState(
-        targetValue = dragFraction ?: fraction,
-        animationSpec = tween(if (dragFraction != null) 0 else 950),
-        label = "waveProgress",
-    )
     val bars = 56
+    val playedThrough = ((dragFraction ?: fraction) * bars).toInt()
+    val amplitudes = remember {
+        FloatArray(bars) { i ->
+            0.22f + 0.78f * kotlin.math.abs(
+                kotlin.math.sin(i * 1.7f) * 0.6f + kotlin.math.sin(i * 0.53f + 1.3f) * 0.4f
+            ).coerceIn(0f, 1f)
+        }
+    }
     Canvas(
         Modifier.fillMaxWidth().height(44.dp)
             .pointerInputSeek(
-                onPreview = { dragFraction = it },
+                onPreview = { dragFraction = it; onPreview(it) },
                 onCommit = { f ->
                     dragFraction = null
+                    onPreview(null)
                     onSeekFraction(f)
                 },
-                onCancel = { dragFraction = null },
+                onCancel = { dragFraction = null; onPreview(null) },
             )
     ) {
         val slot = size.width / bars
         val barW = slot * 0.52f
         for (i in 0 until bars) {
-            val t = i.toFloat() / bars
-            val amp = 0.22f + 0.78f * kotlin.math.abs(
-                kotlin.math.sin(i * 1.7f) * 0.6f + kotlin.math.sin(i * 0.53f + 1.3f) * 0.4f
-            ).coerceIn(0f, 1f)
-            val bh = size.height * amp
-            val played = t <= smoothFraction
+            val bh = size.height * amplitudes[i]
+            val played = i <= playedThrough
             drawRoundRect(
-                color = if (played) XmlyColors.Accent else XmlyColors.TextTertiary.copy(alpha = 0.45f),
+                color = if (played) XmlyColors.Accent else unplayed,
                 topLeft = Offset(i * slot + (slot - barW) / 2, (size.height - bh) / 2),
                 size = androidx.compose.ui.geometry.Size(barW, bh),
                 cornerRadius = androidx.compose.ui.geometry.CornerRadius(barW / 2, barW / 2),
@@ -681,13 +628,11 @@ fun MetaChip(text: String, accent: Boolean = false) {
 /** 自绘播放/暂停字形（miuix Play/Pause 偏细，主按钮要实心分量）。 */
 @Composable
 fun PlayPauseGlyph(playing: Boolean, color: Color, size: Dp = 26.dp) {
-    val glyphScale = remember { Animatable(1f) }
-    LaunchedEffect(playing) {
-        glyphScale.snapTo(0.72f)
-        glyphScale.animateTo(1f, XmlyMotion.tab())
-    }
+    // 初次显示（包括每张推荐卡）无需触发播放状态切换动画。
+    val glyphScale by animateFloatAsState(if (playing) 1f else 0.95f,
+        animationSpec = XmlyMotion.press(), label = "playPause")
     Canvas(Modifier.size(size).graphicsLayer {
-        scaleX = glyphScale.value; scaleY = glyphScale.value
+        scaleX = glyphScale; scaleY = glyphScale
     }) {
         if (playing) {
             val w = this.size.width * 0.26f

@@ -10,6 +10,10 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collectLatest
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
 import androidx.media3.common.PlaybackException
@@ -60,6 +64,9 @@ class PlayerController(context: Context, connectService: Boolean = true) {
     var queueHasMore by mutableStateOf(false); private set
     val hasPrev: Boolean get() = queueIndex > 0
     val hasNext: Boolean get() = queueIndex >= 0 && queueIndex + 1 < queueSize
+    val nextForReading: Track? get() = if (hasNext && queue.getOrNull(queueIndex)?.id == currentTrack?.id)
+        queue.getOrNull(queueIndex + 1) else null
+    var onReadingSeek: ((Long, Long) -> Unit)? = null
     private var pendingSkip: Int = 0
     /**
      * 待执行切集携带的自动跳集额度：自动连播在队列末尾撞上付费集、
@@ -101,7 +108,8 @@ class PlayerController(context: Context, connectService: Boolean = true) {
     private var reconnectJob: Job? = null
     private var reconnectDelayMs = 1_000L
     /** 界面在前台才需要每秒刷新进度状态；后台断点由 PlaybackService 存。 */
-    @Volatile private var uiActive = true
+    private val uiActive = MutableStateFlow(true)
+    internal val uiVisible = uiActive.asStateFlow()
     private val appContext = context.applicationContext
     private val connectServiceEnabled = connectService
     private val scope = CoroutineScope(Dispatchers.Main)
@@ -110,8 +118,7 @@ class PlayerController(context: Context, connectService: Boolean = true) {
     var resolveUrl: (suspend (Track) -> String)? = null
     var onError: ((String) -> Unit)? = null
     var onTrackStarted: ((Track, String, String?) -> Unit)? = null
-    var onProgress: ((Track, Long) -> Unit)? = null
-    /** 暂停/seek/切集/释放时立即落断点，不等每秒 ticker 的节流保存。 */
+    /** 暂停、跳转、切集和释放时立即落断点。 */
     var onPositionFlush: ((Track, Long) -> Unit)? = null
     /** 本地缓存文件播坏时通知上层删除缓存，随后自动改走在线地址重试一次。 */
     var onCachedFileError: ((Track) -> Unit)? = null
@@ -138,42 +145,25 @@ class PlayerController(context: Context, connectService: Boolean = true) {
         restoreSnapshot()
         if (connectService) connect()
         ticker = scope.launch {
-            while (true) {
-                // 耗电审计（2026-12-26）：旧版无论前后台/暂停都每秒醒一次
-                // 写 Compose 状态，后台听书时界面 ticker 与服务存断点重复
-                // 干活。后台只低频待命（断点由服务每 5 秒存、睡眠定时有
-                // 独立 job）；前台暂停且无定时也降到 5 秒，外部点播放有
-                // onIsPlayingChanged 回调把状态顶起来、下一轮恢复每秒。
-                val active = uiActive &&
-                    (isPlaying || playWhenReady || isResolving || sleepEndsAtMs > 0)
-                if (!active) {
-                    delay(5_000)
-                    continue
-                }
-                if (sleepEndsAtMs > 0) {
-                    sleepRemainingMs = (sleepEndsAtMs - System.currentTimeMillis())
-                        .coerceAtLeast(0)
-                }
-                controller?.let { c ->
-                    // 解析新集期间旧集可能还没停：只认 mediaId 与当前集一致的
-                    // 位置/时长，避免把旧集进度写进新集历史。
-                    val mediaId = c.currentMediaItem?.mediaId?.toLongOrNull()
-                    if (mediaId != null && mediaId == currentTrack?.id) {
-                        positionMs = c.currentPosition.coerceAtLeast(0)
-                        if (c.duration > 0) durationMs = c.duration
-                        // 解析新集期间位置可能被 setMediaItem 重置为 0，
-                        // 这时存进度会把历史断点覆盖成开头（剩19分钟
-                        // 点播放却重新开始）。解析完成前只显示不落盘。
-                        if (!isResolving && c.isPlaying) currentTrack?.let { track ->
-                            onProgress?.invoke(track, positionMs)
+            // No polling while stopped. The service owns periodic local and cloud saves.
+            uiVisible.collectLatest { visible ->
+                if (visible) snapshotFlow { isPlaying || sleepTimerMinutes > 0 }.collectLatest { active ->
+                    while (active) {
+                        if (sleepEndsAtMs > 0) {
+                            sleepRemainingMs = (sleepEndsAtMs - System.currentTimeMillis()).coerceAtLeast(0)
                         }
+                        val c = controller
+                        if (c != null && c.isPlaying && !isResolving &&
+                            c.currentMediaItem?.mediaId == currentTrack?.id?.toString()) {
+                            positionMs = c.currentPosition.coerceAtLeast(0)
+                            if (c.duration > 0) durationMs = c.duration
+                        }
+                        delay(1000)
                     }
                 }
-                delay(1000)
             }
         }
     }
-
     private fun connect() {
         if (released || !connectServiceEnabled || controller != null) return
         val token = SessionToken(
@@ -226,6 +216,7 @@ class PlayerController(context: Context, connectService: Boolean = true) {
 
                     override fun onIsPlayingChanged(playing: Boolean) {
                         if (isCurrentMedia()) {
+                            if (!playing && !isResolving) positionMs = c.currentPosition.coerceAtLeast(0)
                             isPlaying = playing
                             // 真起播才记历史：快速连点切集时中间集
                             // 还没出声就被切走，不能刷历史 updatedAt。
@@ -782,6 +773,8 @@ class PlayerController(context: Context, connectService: Boolean = true) {
         // 新集还没真起播前不记历史，快速切走的中间集不污染顺序。
         pendingStartedTrack = null
         val previousTrack = currentTrack
+        // A seek queued before the controller had a media item belongs to that episode only.
+        if (previousTrack?.id != track.id) pendingSeekMs = null
         if (previousTrack != null && previousTrack.id != track.id) {
             flushPosition()
             // 立即停旧集：解析新地址期间不能让旧集继续播、继续写断点，
@@ -1005,6 +998,13 @@ class PlayerController(context: Context, connectService: Boolean = true) {
         }
     }
 
+    // Only the visible transcript reads the high-frequency playback clock.
+    fun transcriptPosition(): Long {
+        val current = controller ?: return positionMs
+        return if (current.isPlaying && current.currentMediaItem?.mediaId == currentTrack?.id?.toString())
+            current.currentPosition.coerceAtLeast(0L) else positionMs
+    }
+
     fun seekTo(ms: Long) {
         // 手动 seek 取代之前排队的切集意图，避免补队列后突然跳走。
         clearPendingSkip()
@@ -1014,6 +1014,7 @@ class PlayerController(context: Context, connectService: Boolean = true) {
             else -> Long.MAX_VALUE
         }
         val target = ms.coerceIn(0, upper)
+        currentTrack?.let { onReadingSeek?.invoke(it.id, target) }
         positionMs = target
         if (isResolving || controller == null ||
             controller?.currentMediaItem?.mediaId?.toLongOrNull() != currentTrack?.id
@@ -1101,7 +1102,7 @@ class PlayerController(context: Context, connectService: Boolean = true) {
 
     /** Activity onStart/onStop 调用；回前台立即对齐一次真实位置。 */
     fun setUiActive(active: Boolean) {
-        uiActive = active
+        uiActive.value = active
         if (active) controller?.let { c ->
             if (c.currentMediaItem?.mediaId?.toLongOrNull() == currentTrack?.id) {
                 positionMs = c.currentPosition.coerceAtLeast(0)
