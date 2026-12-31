@@ -27,10 +27,14 @@ class AltSourceResolver(private val context: Context) {
     private var preferredSource: String = "fanqie_pro"
 
     suspend fun resolve(albumTitle: String?, order: Int, episodeTitle: String? = null): String? {
-        if (albumTitle.isNullOrBlank() || order <= 0) return null
+        if (albumTitle.isNullOrBlank()) return null
+        // 历史/队列恢复的 Track 可能没有 order 字段；从集标题「第NNN集」兜底提取
+        val effectiveOrder = order.takeIf { it > 0 }
+            ?: episodeTitle?.let { extractOrder(it) }
+            ?: return null
         val sources = listOf(preferredSource, "fanqie_pro", "l").distinct()
         for (sourceId in sources) {
-            val url = runCatching { resolveFrom(sourceId, albumTitle, order, episodeTitle) }
+            val url = runCatching { resolveFrom(sourceId, albumTitle, effectiveOrder, episodeTitle) }
                 .onFailure { e ->
                     if (e is CancellationException) throw e
                     android.util.Log.w("AltSource", "[$sourceId] 解析失败: ${e.message}")
@@ -42,6 +46,12 @@ class AltSourceResolver(private val context: Context) {
             }
         }
         return null
+    }
+
+    private fun extractOrder(title: String): Int? {
+        val m = Regex("""第\s*(\d{1,5})\s*[集章话回期节]""").find(title)
+            ?: Regex("""(?:^|[\s\-—_|｜])\s*(\d{1,4})\s*(?:[.\-—_\s]|$)""").find(title)
+        return m?.groupValues?.getOrNull(1)?.toIntOrNull()?.takeIf { it > 0 }
     }
 
     private suspend fun resolveFrom(

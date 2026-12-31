@@ -21,8 +21,8 @@ android {
         // Android 12 (API 31) 适配：不再排除旧机型，玻璃效果走半透明降级实现。
         minSdk = 31
         targetSdk = 37
-        versionCode = 43
-        versionName = "0.8.5-alt-match2"
+        versionCode = 44
+        versionName = "0.8.6-alt-order"
         ndk { abiFilters += "arm64-v8a" }
         // 轻量化：只保留简体中文资源（其余语言走默认 values），
         // 砍掉 core/media3 带进来的 70+ 语言包。
