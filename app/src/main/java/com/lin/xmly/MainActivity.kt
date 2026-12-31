@@ -191,8 +191,8 @@ class MainActivity : ComponentActivity() {
             if (settingsStore.altSourceEnabled) {
                 val url = altCatalog.resolvePlayUrl(track.albumId, track.id, track.order)
                 android.util.Log.d("AltSource", "resolve 结果: ${url.take(80)}")
-                return@resolveUrl url
-            }
+                url
+            } else {
             val local = downloadStore.localUri(track.id)
             when {
                 local == null -> api.resolvePlayUrl(track)
@@ -204,6 +204,7 @@ class MainActivity : ComponentActivity() {
                 } catch (_: Exception) {
                     local
                 }
+            }
             }
         }
         player.resumePositionFor = { track -> historyStore.positionFor(track.id) }
@@ -338,16 +339,16 @@ internal fun AppRoot(
 ) {
     val scope = rememberCoroutineScope()
     /** 备用音源开关打开时，搜索/专辑/曲目全走番茄官方 API，否则走喜马拉雅。 */
-    val useAlt get() = settingsStore?.altSourceEnabled == true && altCatalog != null
+    fun useAlt(): Boolean = settingsStore?.altSourceEnabled == true && altCatalog != null
     suspend fun loadTracksPage(albumId: Long, page: Int = 1, pageSize: Int = 30): com.lin.xmly.api.AlbumTracksPage =
-        if (useAlt) altCatalog!!.albumTracksPage(albumId, page, pageSize)
+        if (useAlt()) altCatalog!!.albumTracksPage(albumId, page, pageSize)
         else api.albumTracksPage(albumId, page = page, pageSize = pageSize)
     suspend fun loadTracks(albumId: Long, page: Int = 1, pageSize: Int = 30): List<com.lin.xmly.api.Track> =
         loadTracksPage(albumId, page, pageSize).tracks
     suspend fun loadAlbumDetail(albumId: Long): com.lin.xmly.api.Album? =
-        if (useAlt) altCatalog!!.albumDetail(albumId) else api.albumDetail(albumId)
+        if (useAlt()) altCatalog!!.albumDetail(albumId) else api.albumDetail(albumId)
     suspend fun searchPage(keyword: String, page: Int = 1, rows: Int = 30): com.lin.xmly.api.AlbumPage =
-        if (useAlt) altCatalog!!.searchAlbumsPage(keyword, page, rows)
+        if (useAlt()) altCatalog!!.searchAlbumsPage(keyword, page, rows)
         else api.searchAlbumsPage(keyword, page, rows)
     suspend fun searchAlbums(keyword: String, page: Int = 1, rows: Int = 30): List<com.lin.xmly.api.Album> =
         searchPage(keyword, page, rows).items
@@ -1392,7 +1393,7 @@ internal fun AppRoot(
             // 没赶上用曲目自带封面兜底，不阻塞播放。
             val coverDeferred = if (album.coverUrl.isNullOrBlank()) {
                 async {
-                    runCatching { loadAlbumDetail(album.id).coverUrl }.getOrNull()
+                    runCatching { loadAlbumDetail(album.id)?.coverUrl }.getOrNull()
                 }
             } else null
             runCatching { loadTracksPage(album.id) }
@@ -1440,7 +1441,7 @@ internal fun AppRoot(
             runCatching { loadAlbumDetail(album.id) }
                 .onSuccess { detail ->
                     if (generation == detailGeneration) {
-                        detailAlbum = mergeAlbum(album, detail)
+                        detailAlbum = mergeAlbum(album, detail ?: album)
                     }
                 }
         }
