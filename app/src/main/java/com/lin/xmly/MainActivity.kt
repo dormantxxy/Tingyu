@@ -129,7 +129,9 @@ class MainActivity : ComponentActivity() {
         DiagnosticsLog.record("启动", "App 冷启动")
         // 媒体通知/超级岛需要通知权限（Android 13+ 运行时申请）；
         // 不申请的话后台播放没有通知卡，岛上也不会出现。
-        if (checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) !=
+        // Android 12 (API 31/32) 没有该运行时权限，通知默认允许，跳过申请。
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU &&
+            checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) !=
             android.content.pm.PackageManager.PERMISSION_GRANTED
         ) {
             requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 1)

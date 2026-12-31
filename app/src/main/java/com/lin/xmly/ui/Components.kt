@@ -52,7 +52,6 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -62,13 +61,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import top.yukonga.miuix.kmp.basic.Icon
 import top.yukonga.miuix.kmp.basic.Text
-import top.yukonga.miuix.kmp.blur.BlendColorEntry
-import top.yukonga.miuix.kmp.blur.BlurDefaults
-import top.yukonga.miuix.kmp.blur.LayerBackdrop
-import top.yukonga.miuix.kmp.blur.blendColors
-import top.yukonga.miuix.kmp.blur.blur
-import top.yukonga.miuix.kmp.blur.drawBackdrop
-import top.yukonga.miuix.kmp.blur.highlight.Highlight
 import top.yukonga.miuix.kmp.icon.MiuixIcons
 import top.yukonga.miuix.kmp.icon.extended.ChevronForward
 import top.yukonga.miuix.kmp.icon.extended.Music
@@ -81,8 +73,11 @@ import java.net.URL
  * 布局/文字/底栏亮度照常可查；生产默认 false 用真 backdrop。
  */
 // 官方模拟器的图形后端可能将模糊层渲染为横向亮条，遮住底栏文字。
+// Android 12 (API 31/32) 的 RuntimeShader 支持不完整（miuix-blur 内部要求 33），
+// 统一走半透明降级玻璃，避免模糊层渲染成色块。
 internal var forceGlassFallback = android.os.Build.HARDWARE == "ranchu" ||
-    android.os.Build.HARDWARE == "goldfish"
+    android.os.Build.HARDWARE == "goldfish" ||
+    android.os.Build.VERSION.SDK_INT < 33
 
 /**
  * 按压回弹：HyperOS 式轻缩放（0.97）+ 弹簧，不用系统水波纹。
@@ -313,35 +308,23 @@ fun CoverImage(
     }
 }
 
-/** 玻璃圆钮（返回/收起等浮在内容上的小按钮）。 */
+/**
+ * 玻璃圆钮（返回/收起等浮在内容上的小按钮）。
+ *
+ * Android 12 (API 31) 适配：原来的 miuix-blur 真 backdrop 依赖已移除
+ * （该库 AAR 清单写死 minSdkVersion=33），统一用半透明玻璃底 + 发丝描边。
+ * 视觉与原来的降级分支一致，只是不再有模糊穿透。
+ */
 @Composable
 fun GlassCircleButton(
-    backdrop: LayerBackdrop? = null,
     size: Dp = 44.dp,
     onClick: () -> Unit,
     content: @Composable () -> Unit,
 ) {
-    val density = LocalDensity.current.density
-    val colors = BlurDefaults.blurColors(
-        blendColors = listOf(BlendColorEntry(XmlyColors.GlassTint)),
-        brightness = 0.04f,
-        saturation = 1.18f,
-    )
-    val glassModifier = if (backdrop != null && !forceGlassFallback) {
-        Modifier.drawBackdrop(
-            backdrop = backdrop,
-            shape = { CircleShape },
-            effects = {
-                blur(18f * density)
-                blendColors(colors)
-            },
-            highlight = { Highlight.GlassStrokeSmallLight },
-        )
-    } else {
-        Modifier.clip(CircleShape)
-            .background(XmlyColors.GlassFallback)
-            .border(0.8.dp, XmlyColors.GlassBorder, CircleShape)
-    }
+    val glassModifier = Modifier
+        .clip(CircleShape)
+        .background(XmlyColors.GlassFallback)
+        .border(0.8.dp, XmlyColors.GlassBorder, CircleShape)
     Box(
         modifier = Modifier
             .size(size)

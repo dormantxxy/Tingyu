@@ -18,12 +18,12 @@ android {
 
     defaultConfig {
         applicationId = "com.lin.xmly"
-        // HyperOS 风格 + 玻璃模糊：minSdk 33 起可用 RenderEffect 背景模糊，
-        // lin 的小米 15 Pro 远高于此；不为旧机型做降级包袱。
-        minSdk = 33
+new" string="true">        // Android 12 (API 31) 适配：HyperOS 玻璃模糊走 RenderEffect（API 31 起可用），
+        // miuix-blur 库内部对 API<33 自动降级为半透明玻璃，不再排除旧机型。
+        minSdk = 31
         targetSdk = 37
-        versionCode = 38
-        versionName = "0.8.0"
+        versionCode = 39
+        versionName = "0.8.1-android12"
         ndk { abiFilters += "arm64-v8a" }
         // 轻量化：只保留简体中文资源（其余语言走默认 values），
         // 砍掉 core/media3 带进来的 70+ 语言包。
@@ -50,7 +50,23 @@ android {
             isShrinkResources = true
             isDebuggable = false
             // 默认生成未签名的 Release，发布时在仓库外使用原签名密钥。
+            // CI 构建：环境变量提供 keystore 时自动签名。
+            if (!System.getenv("TINGYU_KEYSTORE").isNullOrBlank()) {
+                signingConfig = signingConfigs.getByName("ci")
+            }
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
+        }
+    }
+
+    signingConfigs {
+        create("ci") {
+            val storePath = System.getenv("TINGYU_KEYSTORE").orEmpty()
+            if (storePath.isNotBlank()) {
+                storeFile = file(storePath)
+                storePassword = System.getenv("TINGYU_KEYSTORE_PASSWORD").orEmpty()
+                keyAlias = System.getenv("TINGYU_KEY_ALIAS").orEmpty()
+                keyPassword = System.getenv("TINGYU_KEY_PASSWORD").orEmpty()
+            }
         }
     }
 
@@ -90,7 +106,9 @@ dependencies {
     implementation(libs.kotlinx.coroutines.android)
     implementation(libs.miuix.ui)
     implementation(libs.miuix.icons)
-    implementation(libs.miuix.blur) // 真 backdrop 玻璃模糊（minSdk 33 满足其要求）
+    // 说明：miuix-blur 的 AAR 清单写死 minSdkVersion=33，Android 12 (API 31) 无法合并，
+    // 且项目里所有 GlassCircleButton 调用点都没有传入 backdrop（模糊分支从未生效），
+    // 因此不再依赖它，玻璃效果统一走半透明降级实现。
     implementation(libs.compose.ui)
     implementation(libs.compose.foundation)
     implementation(libs.compose.runtime)
