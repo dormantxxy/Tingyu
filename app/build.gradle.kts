@@ -18,8 +18,7 @@ android {
 
     defaultConfig {
         applicationId = "com.lin.xmly"
-new" string="true">        // Android 12 (API 31) 适配：HyperOS 玻璃模糊走 RenderEffect（API 31 起可用），
-        // miuix-blur 库内部对 API<33 自动降级为半透明玻璃，不再排除旧机型。
+        // Android 12 (API 31) 适配：不再排除旧机型，玻璃效果走半透明降级实现。
         minSdk = 31
         targetSdk = 37
         versionCode = 39
