@@ -142,8 +142,9 @@ class MainActivity : ComponentActivity() {
         val searchHistoryStore = SearchHistoryStore(this)
         val playlistStore = PlaylistStore(this)
         val downloadStore = DownloadStore.get(this)
-        // 备用音源（番茄畅听）：设置页开关打开后，播放地址优先走它解析。
-        val altSourceResolver = com.lin.xmly.alt.AltSourceResolver(this)
+        // 番茄畅听目录：设置页「备用音源」开关打开时，搜索/专辑/播放全部走它，
+        // 与喜马拉雅官方 API 完全隔离，不存在书名/章节匹配问题。
+        val altCatalog = com.lin.xmly.alt.AltCatalog(this)
         val api = XimalayaApi(
             cookieProvider = { cookieStore.cookie },
             qualityProvider = { settingsStore.quality },
@@ -184,19 +185,18 @@ class MainActivity : ComponentActivity() {
         player = PlayerController(this)
         // 离线缓存优先：命中本地文件直接播，断网也能听
         player.resolveUrl = { track ->
-            android.util.Log.d("AltSource", "resolveUrl track=${track.id} order=${track.order} album=${track.albumTitle} enabled=${settingsStore.altSourceEnabled}")
+            android.util.Log.d("AltSource", "resolveUrl track=${track.id} order=${track.order} albumId=${track.albumId} enabled=${settingsStore.altSourceEnabled}")
+            // 番茄模式：搜索/专辑/曲目全来自番茄，track.id 就是番茄 chapterId，
+            // track.albumId 就是番茄 bookId，直接调番茄 audio，零匹配。
+            if (settingsStore.altSourceEnabled) {
+                val url = altCatalog.resolvePlayUrl(track.albumId, track.id, track.order)
+                android.util.Log.d("AltSource", "resolve 结果: ${url.take(80)}")
+                return@resolveUrl url
+            }
             val local = downloadStore.localUri(track.id)
-            // 备用音源：开关打开时先用番茄畅听解析，成功就直接播，
-            // 失败再回落到喜马拉雅官方链路（付费集在官方侧本来就拿不到地址）。
-            val alt = if (settingsStore.altSourceEnabled) {
-                altSourceResolver.resolve(track.albumTitle, track.order, track.title)
-            } else null
-            android.util.Log.d("AltSource", "resolve 结果: ${if (alt == null) "null" else alt.take(80)}")
             when {
-                alt != null -> alt
                 local == null -> api.resolvePlayUrl(track)
                 downloadStore.cachedQuality(track.id) == settingsStore.quality -> local
-                // 缓存是旧音质档：优先在线新档，断网/失败再兜底旧缓存。
                 else -> try {
                     api.resolvePlayUrl(track)
                 } catch (e: kotlinx.coroutines.CancellationException) {
@@ -245,7 +245,9 @@ class MainActivity : ComponentActivity() {
                 }
             }
             XmlyTheme(dark = dark) {
-                AppRoot(api, cookieStore, historyStore, player, themeMode,
+                AppRoot(api, cookieStore, historyStore, player,
+                    altCatalog = altCatalog,
+                    themeMode,
                     onThemeMode = { themeMode = it; themeStore.mode = it },
                     downloadStore = downloadStore,
                     settingsStore = settingsStore,
@@ -322,6 +324,7 @@ private fun routeLabel(route: Route): String = when (route) {
 @Composable
 internal fun AppRoot(
     api: XimalayaApi, cookieStore: CookieStore, historyStore: HistoryStore, player: PlayerController,
+    altCatalog: com.lin.xmly.alt.AltCatalog? = null,
     themeMode: ThemeMode = ThemeMode.SYSTEM,
     onThemeMode: ((ThemeMode) -> Unit)? = null,
     downloadStore: DownloadStore? = null,
@@ -334,6 +337,20 @@ internal fun AppRoot(
     appUpdatedAt: String = "",
 ) {
     val scope = rememberCoroutineScope()
+    /** 备用音源开关打开时，搜索/专辑/曲目全走番茄官方 API，否则走喜马拉雅。 */
+    val useAlt get() = settingsStore?.altSourceEnabled == true && altCatalog != null
+    suspend fun loadTracksPage(albumId: Long, page: Int = 1, pageSize: Int = 30): com.lin.xmly.api.AlbumTracksPage =
+        if (useAlt) altCatalog!!.albumTracksPage(albumId, page, pageSize)
+        else api.albumTracksPage(albumId, page = page, pageSize = pageSize)
+    suspend fun loadTracks(albumId: Long, page: Int = 1, pageSize: Int = 30): List<com.lin.xmly.api.Track> =
+        loadTracksPage(albumId, page, pageSize).tracks
+    suspend fun loadAlbumDetail(albumId: Long): com.lin.xmly.api.Album? =
+        if (useAlt) altCatalog!!.albumDetail(albumId) else api.albumDetail(albumId)
+    suspend fun searchPage(keyword: String, page: Int = 1, rows: Int = 30): com.lin.xmly.api.AlbumPage =
+        if (useAlt) altCatalog!!.searchAlbumsPage(keyword, page, rows)
+        else api.searchAlbumsPage(keyword, page, rows)
+    suspend fun searchAlbums(keyword: String, page: Int = 1, rows: Int = 30): List<com.lin.xmly.api.Album> =
+        searchPage(keyword, page, rows).items
     var route by remember { mutableStateOf<Route>(Route.Home) }
     val libraryState = androidx.compose.runtime.saveable.rememberSaveableStateHolder()
     var tab by remember { mutableIntStateOf(0) }
@@ -713,7 +730,7 @@ internal fun AppRoot(
             // 瞬时网络抖动自动重试一次；仍失败保留 hasMore，用户再点
             // 下一集还能重试，不能把队列永久判死。
             for (attempt in 0..1) {
-                val result = runCatching { api.albumTracksPage(albumId, page = page) }
+                val result = runCatching { loadTracksPage(albumId, page = page) }
                 more = result.getOrNull()
                 failure = result.exceptionOrNull()
                 if (more != null) break
@@ -903,7 +920,7 @@ internal fun AppRoot(
                         async {
                             var r: Result<com.lin.xmly.api.AlbumTracksPage>? = null
                             for (attempt in 0..1) {
-                                r = runCatching { api.albumTracksPage(track.albumId, page = pg) }
+                                r = runCatching { loadTracksPage(track.albumId, page = pg) }
                                 if (r.isSuccess) break
                                 if (attempt == 0) delay(600)
                             }
@@ -1086,12 +1103,12 @@ internal fun AppRoot(
                 else {
                     // 三层兜底：详情封面 → 按标题搜同 ID 专辑封面 →
                     // 第一集曲目封面。任一接口字段变化都不至于全占位。
-                    val detail = runCatching { api.albumDetail(album.id) }.getOrNull()
+                    val detail = runCatching { loadAlbumDetail(album.id) }.getOrNull()
                     val cover = detail?.coverUrl?.takeIf { it.isNotBlank() }
-                        ?: runCatching { api.searchAlbums(album.title, rows = 10) }.getOrNull()
+                        ?: runCatching { searchAlbums(album.title, rows = 10) }.getOrNull()
                             ?.firstOrNull { it.id == album.id }?.coverUrl
                             ?.takeIf { it.isNotBlank() }
-                        ?: runCatching { api.albumTracks(album.id, pageSize = 1) }.getOrNull()
+                        ?: runCatching { loadTracks(album.id, pageSize = 1) }.getOrNull()
                             ?.firstOrNull()?.coverUrl?.takeIf { it.isNotBlank() }
                     if (cover == null) album else album.copy(
                         coverUrl = cover,
@@ -1274,7 +1291,7 @@ internal fun AppRoot(
         homeFeedTitle = "搜索结果"
         scope.launch {
             homeLoading = true; homeMessage = null
-            runCatching { api.searchAlbumsPage(keyword) }
+            runCatching { searchPage(keyword) }
                 .onSuccess { pageResult ->
                     if (generation != searchGeneration) return@onSuccess
                     val result = pageResult.items
@@ -1327,7 +1344,7 @@ internal fun AppRoot(
         scope.launch {
             val result = runCatching {
                 when {
-                    keyword.isNotBlank() -> api.searchAlbumsPage(keyword, page = nextPage)
+                    keyword.isNotBlank() -> searchPage(keyword, page = nextPage)
                     channel <= 0 -> api.recommendedAlbumsPage(page = nextPage)
                     else -> api.categoryAlbumsPage(category!!.id, page = nextPage)
                 }
@@ -1375,10 +1392,10 @@ internal fun AppRoot(
             // 没赶上用曲目自带封面兜底，不阻塞播放。
             val coverDeferred = if (album.coverUrl.isNullOrBlank()) {
                 async {
-                    runCatching { api.albumDetail(album.id).coverUrl }.getOrNull()
+                    runCatching { loadAlbumDetail(album.id).coverUrl }.getOrNull()
                 }
             } else null
-            runCatching { api.albumTracksPage(album.id) }
+            runCatching { loadTracksPage(album.id) }
                 .onSuccess { pageResult ->
                     if (request != playRequestGeneration) return@onSuccess
                     if (pageResult.tracks.isEmpty()) {
@@ -1420,7 +1437,7 @@ internal fun AppRoot(
         // 详情与曲目并行拉：旧版串行，详情慢则曲目迟迟不显示；
         // 详情回来与列表字段合并（非空优先），失败保留列表专辑。
         scope.launch {
-            runCatching { api.albumDetail(album.id) }
+            runCatching { loadAlbumDetail(album.id) }
                 .onSuccess { detail ->
                     if (generation == detailGeneration) {
                         detailAlbum = mergeAlbum(album, detail)
@@ -1428,7 +1445,7 @@ internal fun AppRoot(
                 }
         }
         scope.launch {
-            runCatching { api.albumTracksPage(album.id) }
+            runCatching { loadTracksPage(album.id) }
                 .onSuccess { pageResult ->
                     if (generation != detailGeneration) return@onSuccess
                     tracks = pageResult.tracks.distinctBy { it.id }
@@ -1722,7 +1739,7 @@ internal fun AppRoot(
         scope.launch {
             detailLoading = true
             val nextPage = detailPage + 1
-            runCatching { api.albumTracksPage(album.id, page = nextPage) }
+            runCatching { loadTracksPage(album.id, page = nextPage) }
                 .onSuccess { pageResult ->
                     if (generation != detailGeneration) return@onSuccess
                     val more = pageResult.tracks
