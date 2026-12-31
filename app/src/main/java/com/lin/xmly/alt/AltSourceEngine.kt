@@ -48,7 +48,8 @@ class AltSourceEngine private constructor(
     }
 
     companion object {
-        private const val SOURCES = "fanqie.js" to "fanqie_pro"
+        private const val FANQIE_ASSET = "fanqie.js"
+        private const val FANQIE_ID = "fanqie_pro"
         private val EXTRA_SOURCES = listOf("lanren.js" to "l")
         private const val PRELUDE_ASSET = "prelude.js"
         private const val MEMORY_LIMIT = 96L * 1024 * 1024
@@ -81,7 +82,7 @@ class AltSourceEngine private constructor(
                 quickJs.evaluate<Unit>(readAsset(context, PRELUDE_ASSET), PRELUDE_ASSET)
                 // 每个源运行在独立的作用域里：包一层 IIFE，避免多个脚本的顶层变量互相污染，
                 // 同时在注册时把源对象收进 prelude 的 __sources 表。
-                for ((asset, expectedId) in listOf(SOURCES) + EXTRA_SOURCES) {
+                for ((asset, expectedId) in listOf(FANQIE_ASSET to FANQIE_ID) + EXTRA_SOURCES) {
                     val source = readAsset(context, asset)
                     quickJs.evaluate<Unit>(
                         "(function(){\n$source\n})();\nundefined;",

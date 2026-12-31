@@ -116,6 +116,7 @@ dependencies {
     // 备用音源沙箱：跑 .jdr 接口源脚本（番茄畅听），带 arm64-v8a so，minSdk 23
     implementation(libs.quickjs.kt)
     implementation(libs.okhttp)
+    implementation(libs.kotlinx.serialization.json)
     testImplementation("org.robolectric:robolectric:4.18.1")
     testImplementation("junit:junit:4.13.2")
     // 网络/JSON/图片先用平台能力（HttpURLConnection + org.json + BitmapFactory），
