@@ -21,8 +21,8 @@ android {
         // Android 12 (API 31) 适配：不再排除旧机型，玻璃效果走半透明降级实现。
         minSdk = 31
         targetSdk = 37
-        versionCode = 40
-        versionName = "0.8.2-alt-source"
+        versionCode = 41
+        versionName = "0.8.3-alt-fallback"
         ndk { abiFilters += "arm64-v8a" }
         // 轻量化：只保留简体中文资源（其余语言走默认 values），
         // 砍掉 core/media3 带进来的 70+ 语言包。
@@ -115,6 +115,7 @@ dependencies {
     implementation(libs.media3.session)
     // 备用音源沙箱：跑 .jdr 接口源脚本（番茄畅听），带 arm64-v8a so，minSdk 23
     implementation(libs.quickjs.kt)
+    implementation(libs.okhttp)
     testImplementation("org.robolectric:robolectric:4.18.1")
     testImplementation("junit:junit:4.13.2")
     // 网络/JSON/图片先用平台能力（HttpURLConnection + org.json + BitmapFactory），

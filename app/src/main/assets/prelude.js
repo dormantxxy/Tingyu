@@ -1,8 +1,9 @@
-// 备用音源沙箱 prelude：给 .jdr 源脚本提供它需要的全局 API。
-// 所有宿主能力都通过 globalThis.__xxx 桥到 Kotlin 侧，跨边界只用字符串。
+// Injected into every source sandbox before the source script. Defines the
+// public helper API plus the registerSource() registration hook, and bridges
+// crypto/http calls to the Kotlin host (strings only across the boundary).
 'use strict';
 (() => {
-  let registered = null;
+  const sources = Object.create(null);
 
   globalThis.registerSource = (source) => {
     if (!source || typeof source !== 'object' || Array.isArray(source)) {
@@ -11,17 +12,30 @@
     if (typeof source.id !== 'string' || !source.id) {
       throw new Error('registerSource 缺少 id 字符串');
     }
-    registered = source;
+    sources[source.id] = source;
   };
 
-  const host = (name) => {
-    const fn = globalThis[name];
-    if (typeof fn !== 'function') throw new Error('宿主缺少 ' + name);
-    return fn;
+  // ---------- bytes helpers (pure JS) ----------
+  const hexToBytes = (hex) => {
+    if (typeof hex !== 'string' || hex.length % 2 !== 0) {
+      throw new Error('hexToBytes 需要偶数长度的 hex 字符串');
+    }
+    const out = new Uint8Array(hex.length / 2);
+    for (let i = 0; i < out.length; i++) {
+      const v = parseInt(hex.substr(i * 2, 2), 16);
+      if (Number.isNaN(v)) throw new Error('hexToBytes 含非法字符');
+      out[i] = v;
+    }
+    return out;
   };
 
-  // ---------- 字节工具（纯 JS） ----------
-  const B64_CHARS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+  const bytesToHex = (bytes) => {
+    let s = '';
+    for (let i = 0; i < bytes.length; i++) {
+      s += (bytes[i] < 16 ? '0' : '') + bytes[i].toString(16);
+    }
+    return s;
+  };
 
   const utf8ToBytes = (str) => {
     str = String(str);
@@ -35,10 +49,15 @@
           i++;
         }
       }
-      if (c < 0x80) out.push(c);
-      else if (c < 0x800) out.push(0xc0 | (c >> 6), 0x80 | (c & 0x3f));
-      else if (c < 0x10000) out.push(0xe0 | (c >> 12), 0x80 | ((c >> 6) & 0x3f), 0x80 | (c & 0x3f));
-      else out.push(0xf0 | (c >> 18), 0x80 | ((c >> 12) & 0x3f), 0x80 | ((c >> 6) & 0x3f), 0x80 | (c & 0x3f));
+      if (c < 0x80) {
+        out.push(c);
+      } else if (c < 0x800) {
+        out.push(0xc0 | (c >> 6), 0x80 | (c & 0x3f));
+      } else if (c < 0x10000) {
+        out.push(0xe0 | (c >> 12), 0x80 | ((c >> 6) & 0x3f), 0x80 | (c & 0x3f));
+      } else {
+        out.push(0xf0 | (c >> 18), 0x80 | ((c >> 12) & 0x3f), 0x80 | ((c >> 6) & 0x3f), 0x80 | (c & 0x3f));
+      }
     }
     return new Uint8Array(out);
   };
@@ -48,17 +67,30 @@
     for (let i = 0; i < bytes.length; ) {
       const b0 = bytes[i];
       let cp;
-      if (b0 < 0x80) { cp = b0; i += 1; }
-      else if (b0 < 0xe0) { cp = ((b0 & 0x1f) << 6) | (bytes[i + 1] & 0x3f); i += 2; }
-      else if (b0 < 0xf0) { cp = ((b0 & 0x0f) << 12) | ((bytes[i + 1] & 0x3f) << 6) | (bytes[i + 2] & 0x3f); i += 3; }
-      else { cp = ((b0 & 0x07) << 18) | ((bytes[i + 1] & 0x3f) << 12) | ((bytes[i + 2] & 0x3f) << 6) | (bytes[i + 3] & 0x3f); i += 4; }
+      if (b0 < 0x80) {
+        cp = b0;
+        i += 1;
+      } else if (b0 < 0xe0) {
+        cp = ((b0 & 0x1f) << 6) | (bytes[i + 1] & 0x3f);
+        i += 2;
+      } else if (b0 < 0xf0) {
+        cp = ((b0 & 0x0f) << 12) | ((bytes[i + 1] & 0x3f) << 6) | (bytes[i + 2] & 0x3f);
+        i += 3;
+      } else {
+        cp = ((b0 & 0x07) << 18) | ((bytes[i + 1] & 0x3f) << 12) | ((bytes[i + 2] & 0x3f) << 6) | (bytes[i + 3] & 0x3f);
+        i += 4;
+      }
       if (cp > 0xffff) {
         cp -= 0x10000;
         out += String.fromCharCode(0xd800 + (cp >> 10), 0xdc00 + (cp & 0x3ff));
-      } else out += String.fromCharCode(cp);
+      } else {
+        out += String.fromCharCode(cp);
+      }
     }
     return out;
   };
+
+  const B64_CHARS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
 
   const b64FromBytes = (bytes) => {
     let out = '';
@@ -77,110 +109,189 @@
   const bytesFromB64 = (str) => {
     str = String(str).replace(/[\s=]+/g, '');
     const out = [];
-    let buffer = 0, bits = 0;
+    let buffer = 0;
+    let bits = 0;
     for (let i = 0; i < str.length; i++) {
       const v = B64_CHARS.indexOf(str[i]);
       if (v < 0) throw new Error('base64Decode 含非法字符');
       buffer = (buffer << 6) | v;
       bits += 6;
-      if (bits >= 8) { bits -= 8; out.push((buffer >> bits) & 0xff); }
+      if (bits >= 8) {
+        bits -= 8;
+        out.push((buffer >> bits) & 0xff);
+      }
     }
     return new Uint8Array(out);
   };
 
-  const hexToBytes = (hex) => {
-    if (typeof hex !== 'string' || hex.length % 2 !== 0) throw new Error('hexToBytes 需要偶数长度的 hex 字符串');
-    const out = new Uint8Array(hex.length / 2);
-    for (let i = 0; i < out.length; i++) {
-      const v = parseInt(hex.substr(i * 2, 2), 16);
-      if (Number.isNaN(v)) throw new Error('hexToBytes 含非法字符');
-      out[i] = v;
-    }
-    return out;
-  };
-
-  const bytesToHex = (bytes) => {
-    let s = '';
-    for (let i = 0; i < bytes.length; i++) s += (bytes[i] < 16 ? '0' : '') + bytes[i].toString(16);
-    return s;
-  };
-
   const toB64 = (data) => (typeof data === 'string' ? b64FromBytes(utf8ToBytes(data)) : b64FromBytes(data));
+  const keyToB64 = toB64;
 
-  // ---------- 公开 API ----------
-  globalThis.md5Hex = (t) => host('__md5Hex')(String(t));
-  globalThis.sha256Hex = (t) => host('__sha256Hex')(String(t));
-  globalThis.hmacSha256Hex = (k, t) => host('__hmacSha256Hex')(String(k), String(t));
+  const host = (name) => {
+    const fn = globalThis[name];
+    if (typeof fn !== 'function') throw new Error('宿主缺少 ' + name);
+    return fn;
+  };
 
-  globalThis.base64Encode = toB64;
-  globalThis.base64Decode = bytesFromB64;
-  globalThis.base64ToUtf8 = (s) => bytesToUtf8(bytesFromB64(s));
+  // ---------- public API ----------
+  globalThis.md5Hex = (text) => host('__md5Hex')(String(text));
+  globalThis.sha256Hex = (text) => host('__sha256Hex')(String(text));
+  globalThis.hmacSha256Hex = (key, text) => host('__hmacSha256Hex')(String(key), String(text));
+
+  globalThis.base64Encode = (data) => toB64(data);
+  globalThis.base64Decode = (str) => bytesFromB64(str);
+  globalThis.base64ToUtf8 = (str) => bytesToUtf8(bytesFromB64(str));
 
   globalThis.hexToBytes = hexToBytes;
   globalThis.bytesToHex = bytesToHex;
   globalThis.utf8ToBytes = utf8ToBytes;
   globalThis.bytesToUtf8 = bytesToUtf8;
 
-  globalThis.aesEcbEncryptB64 = (data, key) => host('__aesEcbEncryptB64')(toB64(data), toB64(key));
-  globalThis.aesEcbDecryptB64 = (data, key) => host('__aesEcbDecryptB64')(toB64(data), toB64(key));
+  globalThis.aesEcbEncryptB64 = (data, key) => host('__aesEcbEncryptB64')(toB64(data), keyToB64(key));
   globalThis.aesEcbDecrypt = (data, key) =>
-    bytesFromB64(host('__aesEcbDecryptB64')(typeof data === 'string' ? data : b64FromBytes(data), toB64(key)));
-  globalThis.aesCbcEncryptB64 = (data, key, iv) => host('__aesCbcEncryptB64')(toB64(data), toB64(key), toB64(iv));
-  globalThis.aesCbcDecryptB64 = (data, key, iv) => host('__aesCbcDecryptB64')(toB64(data), toB64(key), toB64(iv));
+    bytesFromB64(host('__aesEcbDecryptB64')(typeof data === 'string' ? data : b64FromBytes(data), keyToB64(key)));
 
-  globalThis.urlEncode = encodeURIComponent;
-  globalThis.urlDecode = decodeURIComponent;
-  globalThis.timestamp = () => Math.floor(Date.now() / 1000);
-  globalThis.timestampMs = () => Date.now();
-  globalThis.randomBytes = (n) => {
-    const out = new Uint8Array(n);
-    for (let i = 0; i < n; i++) out[i] = Math.floor(Math.random() * 256);
-    return out;
-  };
+  // AES-CBC (PKCS#5). NetEase's weapi signs with two chained CBC passes; the
+  // second pass re-encrypts the base64 of the first, so both directions are
+  // exposed and both accept strings or byte arrays.
+  globalThis.aesCbcEncrypt = (data, key, iv) =>
+    bytesFromB64(host('__aesCbcEncryptB64')(toB64(data), keyToB64(key), keyToB64(iv)));
+  globalThis.aesCbcDecrypt = (data, key, iv) =>
+    bytesFromB64(host('__aesCbcDecryptB64')(
+      typeof data === 'string' ? data : b64FromBytes(data),
+      keyToB64(key),
+      keyToB64(iv),
+    ));
+
+  // Textbook RSA (no padding), returning the block sized to the modulus.
+  // `encSecKey` in weapi is exactly this: reversed secret key → m^e mod n.
+  globalThis.rsaEncrypt = (data, modulusHex, exponentHex) =>
+    bytesFromB64(host('__rsaEncryptB64')(
+      toB64(data),
+      String(modulusHex),
+      String(exponentHex || '010001'),
+    ));
+
+  globalThis.aesGcmEncrypt = (key, nonce, data) =>
+    bytesFromB64(host('__aesGcmEncryptB64')(keyToB64(key), b64FromBytes(nonce), toB64(data)));
+  globalThis.aesGcmDecrypt = (key, nonce, cipherWithTag) =>
+    bytesFromB64(
+      host('__aesGcmDecryptB64')(
+        keyToB64(key),
+        b64FromBytes(nonce),
+        typeof cipherWithTag === 'string' ? cipherWithTag : b64FromBytes(cipherWithTag),
+      ),
+    );
+
+  globalThis.chacha20Poly1305Encrypt = (key, nonce, data) =>
+    bytesFromB64(host('__chacha20Poly1305EncryptB64')(keyToB64(key), b64FromBytes(nonce), toB64(data)));
+  globalThis.chacha20Poly1305Decrypt = (key, nonce, cipherWithTag) =>
+    bytesFromB64(
+      host('__chacha20Poly1305DecryptB64')(
+        keyToB64(key),
+        b64FromBytes(nonce),
+        typeof cipherWithTag === 'string' ? cipherWithTag : b64FromBytes(cipherWithTag),
+      ),
+    );
+
+  globalThis.sm4EcbEncrypt = (data, key) => bytesFromB64(host('__sm4EcbEncryptB64')(toB64(data), keyToB64(key)));
+  globalThis.sm4EcbDecrypt = (data, key) =>
+    bytesFromB64(
+      host('__sm4EcbDecryptB64')(typeof data === 'string' ? data : b64FromBytes(data), keyToB64(key)),
+    );
+
+  globalThis.randomBytes = (n) => bytesFromB64(host('__randomBytesB64')(n | 0));
+  globalThis.timestamp = () => host('__timestamp')();
+  globalThis.timestampMs = () => host('__timestampMs')();
+  globalThis.urlEncode = (text) => host('__urlEncode')(String(text));
+  globalThis.urlDecode = (text) => host('__urlDecode')(String(text));
   globalThis.log = (...args) => host('__log')(args.map((a) => String(a)).join(' '));
-  globalThis.sleep = (ms) => new Promise((r) => setTimeout(r, Math.min(Number(ms) || 0, 5000)));
 
-  // ---------- http 桥 ----------
-  const buildQuery = (params) => {
-    if (!params) return '';
-    const parts = [];
-    for (const k of Object.keys(params)) {
-      const v = params[k];
-      if (v === undefined || v === null) continue;
-      parts.push(encodeURIComponent(k) + '=' + encodeURIComponent(String(v)));
-    }
-    return parts.join('&');
+  // HTML scraping. The selector runs host-side (jsoup); the script only names
+  // the fields it wants, which keeps a whole DOM off the JNI boundary.
+  //   htmlSelect(html, { list: '.list li', base, fields: { id: 'a@href', title: 'h3@text' } })
+  // Field syntax: "selector@attribute", "@text" (element itself), or a bare
+  // selector meaning its text. href/src come back absolute when `base` is given.
+  globalThis.htmlSelect = (html, opts) => {
+    const options = opts || {};
+    return JSON.parse(
+      host('__htmlSelect')(
+        String(html == null ? '' : html),
+        String(options.list || 'body'),
+        String(options.base || ''),
+        JSON.stringify(options.fields || {}),
+      ),
+    );
   };
 
-  const doRequest = async (method, url, opts) => {
-    opts = opts || {};
-    let full = String(url);
-    const q = buildQuery(opts.params);
-    if (q) full += (full.indexOf('?') >= 0 ? '&' : '?') + q;
-    const headers = opts.headers || {};
-    let body = null;
-    if (opts.json !== undefined) {
-      body = JSON.stringify(opts.json);
-      headers['Content-Type'] = headers['Content-Type'] || 'application/json';
-    } else if (opts.body !== undefined) {
-      body = typeof opts.body === 'string' ? opts.body : bytesToUtf8(opts.body);
+  globalThis.htmlText = (html) => host('__htmlText')(String(html == null ? '' : html));
+
+  // Cooperative pacing for hosts that throttle (see __sleep on the Kotlin side).
+  globalThis.sleep = async (ms) => { await host('__sleep')(ms | 0); };
+
+  // ---------- host session (optional) ----------
+  // Every helper degrades to a no-op when the host does not provide the
+  // binding, so the same script runs on hosts with and without login support.
+  // Sources written for ShunSources already guard with `typeof host.cookies`.
+  globalThis.cookies = (url) =>
+    typeof globalThis.__cookies === 'function' ? String(globalThis.__cookies(String(url))) : '';
+
+  globalThis.getPref = (key, defaultValue) => {
+    if (typeof globalThis.__getPref !== 'function') return defaultValue;
+    const value = globalThis.__getPref(String(key));
+    return value === undefined || value === null || value === '' ? defaultValue : String(value);
+  };
+
+  globalThis.setPref = (key, value) => {
+    if (typeof globalThis.__setPref === 'function') {
+      globalThis.__setPref(String(key), value === undefined || value === null ? '' : String(value));
     }
-    const raw = host('__httpRequest')(method, full, JSON.stringify(headers), body || '');
-    return JSON.parse(raw);
   };
 
   globalThis.http = {
-    get: (url, opts) => doRequest('GET', url, opts),
-    post: (url, opts) => doRequest('POST', url, opts),
+    get: async (url, options = {}) =>
+      JSON.parse(await host('__httpRequest')('GET', String(url), JSON.stringify(options))),
+    post: async (url, options = {}) =>
+      JSON.parse(await host('__httpRequest')('POST', String(url), JSON.stringify(options))),
   };
 
-  // ---------- 调用入口 ----------
-  globalThis.__invoke = async (stage, paramsJson) => {
-    if (!registered) throw new Error('源脚本未调用 registerSource');
-    const fn = registered[stage];
-    if (typeof fn !== 'function') throw new Error('源未实现阶段: ' + stage);
-    const params = JSON.parse(paramsJson || '{}');
-    const result = await fn(params);
+  // ---------- host-facing hooks ----------
+  globalThis.__invoke = async (sourceId, stage, paramsJson) => {
+    const registered = sources[sourceId];
+    if (!registered) throw new Error('源未注册: ' + sourceId);
+    const fn = stage === 'login' ? registered.checkLogin : registered[stage];
+    if (typeof fn !== 'function') throw new Error('该源未实现 ' + stage + '()');
+    const params = paramsJson ? JSON.parse(paramsJson) : {};
+    const result = await fn.call(registered, params);
     return JSON.stringify(result === undefined ? null : result);
+  };
+
+  globalThis.__invokeEntry = async (sourceId, entry, paramsJson) => {
+    try {
+      const registered = sources[sourceId];
+      if (!registered) throw new Error('源未注册: ' + sourceId);
+      const fn = registered[entry] || globalThis[entry];
+      if (typeof fn !== 'function') throw new Error('推荐脚本缺少 ' + entry);
+      const params = paramsJson ? JSON.parse(paramsJson) : {};
+      const result = await fn.call(registered, params);
+      return JSON.stringify({ ok: true, json: JSON.stringify(result === undefined ? null : result) });
+    } catch (e) {
+      return JSON.stringify({ ok: false, error: String((e && e.message) || e) });
+    }
+  };
+
+  globalThis.__sourceInfo = (sourceId) => {
+    const registered = sources[sourceId || ''];
+    if (!registered) return null;
+    return JSON.stringify({
+      id: registered.id,
+      search: typeof registered.search === 'function',
+      chapters: typeof registered.chapters === 'function',
+      audio: typeof registered.audio === 'function',
+      loginUrl: typeof registered.loginUrl === 'string' ? registered.loginUrl : '',
+      loginDesktop: registered.loginDesktop === true,
+      loginAltUrl: typeof registered.loginAltUrl === 'string' ? registered.loginAltUrl : '',
+      canCheckLogin: typeof registered.checkLogin === 'function',
+    });
   };
 })();
