@@ -8,15 +8,15 @@ import kotlinx.coroutines.CancellationException
  *
  * 匹配策略（越靠前越可信）：
  * 1. 用专辑标题搜番茄，书名归一化后完全相同的取第一条；
- * 2. 没有完全相同的，取标题包含关系且集数最接近的一本；
+ * 2. 没有完全相同的，取标题包含关系且集数最多的一本；
  * 3. 都没有就直接用搜索第一条（番茄搜索本身按相关性排）。
  *
  * 章节对齐按 `order`（集序号）：喜马拉雅第 N 集 ↔ 番茄第 N 集。
- * 番茄集数与喜马拉雅不一致时按较小值截断，避免越界。
+ * 番茄集数与喜马拉雅不一致时越界取最后一集兜底。
  */
 class AltSourceResolver(private val context: Context) {
 
-    private val engine get() = AltSourceEngine.get(context)
+    private suspend fun getEngine(): AltSourceEngine = AltSourceEngine.get(context)
 
     /** 解析结果缓存：同一本书的章节列表只拉一次。 */
     private val chapterCache = mutableMapOf<String, List<AltChapter>>()
@@ -31,14 +31,14 @@ class AltSourceResolver(private val context: Context) {
     suspend fun resolve(albumTitle: String?, order: Int): String? {
         if (albumTitle.isNullOrBlank() || order <= 0) return null
         return try {
-            val book = bookCache[albumTitle] ?: pickBook(albumTitle).also {
+            val engine = getEngine()
+            val book = bookCache[albumTitle] ?: pickBook(engine, albumTitle).also {
                 if (it != null) bookCache[albumTitle] = it
             } ?: return null
             val chapters = chapterCache[book.id] ?: engine.chapters(book.id).also {
                 chapterCache[book.id] = it
             }
             if (chapters.isEmpty()) return null
-            // 按 order 找对应集；越界时取最后一集（集数不一致时的兜底）
             val target = chapters.firstOrNull { it.order == order }
                 ?: chapters.getOrNull(order - 1)
                 ?: chapters.lastOrNull()
@@ -53,7 +53,7 @@ class AltSourceResolver(private val context: Context) {
     }
 
     /** 搜同名书：先精确匹配，再包含匹配，最后退回第一条。 */
-    private suspend fun pickBook(albumTitle: String): AltBook? {
+    private suspend fun pickBook(engine: AltSourceEngine, albumTitle: String): AltBook? {
         val keyword = normalize(albumTitle)
         val books = engine.search(keyword, page = 1, limit = 20)
         if (books.isEmpty()) return null
@@ -65,7 +65,7 @@ class AltSourceResolver(private val context: Context) {
         return contained ?: books.first()
     }
 
-    /** 归一化：去掉标点、书名号、括号里的补充说明，只留汉字数字字母。 */
+    /** 归一化：去掉括号里的补充说明与标点，只留汉字数字字母。 */
     private fun normalize(s: String): String {
         val noBracket = s.replace(Regex("[（(【\\[].*?[）)】\\]]"), "")
         return noBracket.replace(Regex("[^\\u4e00-\\u9fa5a-zA-Z0-9]"), "").lowercase()

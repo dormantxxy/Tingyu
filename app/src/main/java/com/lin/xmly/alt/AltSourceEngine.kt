@@ -3,8 +3,9 @@ package com.lin.xmly.alt
 import android.content.Context
 import android.util.Base64
 import com.dokar.quickjs.QuickJs
+import com.dokar.quickjs.binding.asyncFunction
 import com.dokar.quickjs.binding.function
-import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -33,36 +34,37 @@ import javax.crypto.spec.SecretKeySpec
  */
 class AltSourceEngine private constructor(
     private val quickJs: QuickJs,
-    private val dispatcher: kotlinx.coroutines.CoroutineDispatcher,
+    private val dispatcher: CoroutineDispatcher,
 ) : Closeable {
 
     /** 调用脚本的 search 阶段，返回书目数组。 */
-    suspend fun search(keyword: String, page: Int = 1, limit: Int = 20): List<AltBook> =
-        withContext(dispatcher) {
-            val params = JSONObject()
-                .put("keyword", keyword)
-                .put("page", page)
-                .put("limit", limit)
-            val raw = quickJs.evaluate<String>("await __invoke('search', ${jsString(params.toString())})")
-            parseBooks(raw)
-        }
+    suspend fun search(keyword: String, page: Int = 1, limit: Int = 20): List<AltBook> {
+        val params = JSONObject()
+            .put("keyword", keyword)
+            .put("page", page)
+            .put("limit", limit)
+        val raw = invoke("search", params.toString())
+        return parseBooks(raw)
+    }
 
     /** 调用 chapters 阶段，返回章节数组（size=0 表示一次拉完）。 */
-    suspend fun chapters(bookId: String): List<AltChapter> = withContext(dispatcher) {
+    suspend fun chapters(bookId: String): List<AltChapter> {
         val params = JSONObject().put("bookId", bookId).put("page", 1).put("size", 0)
-        val raw = quickJs.evaluate<String>("await __invoke('chapters', ${jsString(params.toString())})")
-        parseChapters(raw)
+        return parseChapters(invoke("chapters", params.toString()))
     }
 
     /** 调用 audio 阶段，返回可播放直链。 */
-    suspend fun audio(bookId: String, chapterId: String, order: Int): String =
+    suspend fun audio(bookId: String, chapterId: String, order: Int): String {
+        val params = JSONObject()
+            .put("bookId", bookId)
+            .put("chapterId", chapterId)
+            .put("order", order)
+        return parseAudio(invoke("audio", params.toString()))
+    }
+
+    private suspend fun invoke(stage: String, paramsJson: String): String =
         withContext(dispatcher) {
-            val params = JSONObject()
-                .put("bookId", bookId)
-                .put("chapterId", chapterId)
-                .put("order", order)
-            val raw = quickJs.evaluate<String>("await __invoke('audio', ${jsString(params.toString())})")
-            parseAudio(raw)
+            quickJs.evaluate("await __invoke(${jsString(stage)}, ${jsString(paramsJson)})")
         }
 
     override fun close() {
@@ -78,21 +80,23 @@ class AltSourceEngine private constructor(
         @Volatile
         private var instance: AltSourceEngine? = null
 
-        fun get(context: Context): AltSourceEngine {
+        suspend fun get(context: Context): AltSourceEngine {
             instance?.let { return it }
             return synchronized(this) {
                 instance ?: create(context.applicationContext).also { instance = it }
             }
         }
 
-        private fun create(context: Context): AltSourceEngine {
+        private suspend fun create(context: Context): AltSourceEngine {
             val executor = Executors.newSingleThreadExecutor { r -> Thread(r, "alt-source-js") }
             val dispatcher = executor.asCoroutineDispatcher()
-            val quickJs = QuickJs.create(jobDispatcher = dispatcher as kotlinx.coroutines.CoroutineDispatcher)
+            val quickJs = QuickJs.create(jobDispatcher = dispatcher)
             quickJs.memoryLimit = MEMORY_LIMIT
-            defineBindings(quickJs)
-            quickJs.evaluate<Unit>(readAsset(context, PRELUDE_ASSET), PRELUDE_ASSET)
-            quickJs.evaluate<Unit>(readAsset(context, SCRIPT_ASSET), SCRIPT_ASSET)
+            withContext(dispatcher) {
+                defineBindings(quickJs)
+                quickJs.evaluate<Unit>(readAsset(context, PRELUDE_ASSET), PRELUDE_ASSET)
+                quickJs.evaluate<Unit>(readAsset(context, SCRIPT_ASSET), SCRIPT_ASSET)
+            }
             return AltSourceEngine(quickJs, dispatcher)
         }
 
@@ -101,64 +105,80 @@ class AltSourceEngine private constructor(
 
         /** 注册宿主能力：脚本里用 globalThis.__xxx 调用。 */
         private fun defineBindings(quickJs: QuickJs) {
-            quickJs.function("__md5Hex") { text: String ->
-                MessageDigest.getInstance("MD5").digest(text.toByteArray())
+            quickJs.function("__md5Hex") { args ->
+                MessageDigest.getInstance("MD5").digest(args.string(0).toByteArray())
                     .joinToString("") { "%02x".format(it) }
             }
-            quickJs.function("__sha256Hex") { text: String ->
-                MessageDigest.getInstance("SHA-256").digest(text.toByteArray())
+            quickJs.function("__sha256Hex") { args ->
+                MessageDigest.getInstance("SHA-256").digest(args.string(0).toByteArray())
                     .joinToString("") { "%02x".format(it) }
             }
-            quickJs.function("__hmacSha256Hex") { key: String, text: String ->
+            quickJs.function("__hmacSha256Hex") { args ->
                 Mac.getInstance("HmacSHA256")
-                    .apply { init(SecretKeySpec(key.toByteArray(), "HmacSHA256")) }
-                    .doFinal(text.toByteArray())
+                    .apply { init(SecretKeySpec(args.string(0).toByteArray(), "HmacSHA256")) }
+                    .doFinal(args.string(1).toByteArray())
                     .joinToString("") { "%02x".format(it) }
             }
-            quickJs.function("__aesEcbEncryptB64") { dataB64: String, keyB64: String ->
+            quickJs.function("__aesEcbEncryptB64") { args ->
                 val cipher = Cipher.getInstance("AES/ECB/PKCS5Padding")
-                cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(b64d(keyB64), "AES"))
-                Base64.encodeToString(cipher.doFinal(b64d(dataB64)), Base64.NO_WRAP)
+                cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(unb64(args.string(1)), "AES"))
+                b64(cipher.doFinal(unb64(args.string(0))))
             }
-            quickJs.function("__aesEcbDecryptB64") { dataB64: String, keyB64: String ->
+            quickJs.function("__aesEcbDecryptB64") { args ->
                 val cipher = Cipher.getInstance("AES/ECB/PKCS5Padding")
-                cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(b64d(keyB64), "AES"))
-                Base64.encodeToString(cipher.doFinal(b64d(dataB64)), Base64.NO_WRAP)
+                cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(unb64(args.string(1)), "AES"))
+                b64(cipher.doFinal(unb64(args.string(0))))
             }
-            quickJs.function("__aesCbcEncryptB64") { dataB64: String, keyB64: String, ivB64: String ->
+            quickJs.function("__aesCbcEncryptB64") { args ->
                 val cipher = Cipher.getInstance("AES/CBC/PKCS5Padding")
                 cipher.init(
                     Cipher.ENCRYPT_MODE,
-                    SecretKeySpec(b64d(keyB64), "AES"),
-                    IvParameterSpec(b64d(ivB64)),
+                    SecretKeySpec(unb64(args.string(1)), "AES"),
+                    IvParameterSpec(unb64(args.string(2))),
                 )
-                Base64.encodeToString(cipher.doFinal(b64d(dataB64)), Base64.NO_WRAP)
+                b64(cipher.doFinal(unb64(args.string(0))))
             }
-            quickJs.function("__aesCbcDecryptB64") { dataB64: String, keyB64: String, ivB64: String ->
+            quickJs.function("__aesCbcDecryptB64") { args ->
                 val cipher = Cipher.getInstance("AES/CBC/PKCS5Padding")
                 cipher.init(
                     Cipher.DECRYPT_MODE,
-                    SecretKeySpec(b64d(keyB64), "AES"),
-                    IvParameterSpec(b64d(ivB64)),
+                    SecretKeySpec(unb64(args.string(1)), "AES"),
+                    IvParameterSpec(unb64(args.string(2))),
                 )
-                Base64.encodeToString(cipher.doFinal(b64d(dataB64)), Base64.NO_WRAP)
+                b64(cipher.doFinal(unb64(args.string(0))))
             }
-            quickJs.function("__httpRequest") { method: String, url: String, headersJson: String, body: String ->
-                httpRequest(method, url, headersJson, body)
+            quickJs.function("__log") { args ->
+                android.util.Log.d("AltSource", args.string(0))
             }
-            quickJs.function("__log") { message: String ->
-                android.util.Log.d("AltSource", message)
+            quickJs.asyncFunction("__httpRequest") { args ->
+                httpRequest(
+                    args.string(0),
+                    args.string(1),
+                    args.string(2),
+                    (args.getOrNull(3) as? String).orEmpty(),
+                )
             }
         }
 
-        private fun b64d(s: String): ByteArray = Base64.decode(s, Base64.DEFAULT)
+        private fun b64(bytes: ByteArray): String = Base64.encodeToString(bytes, Base64.NO_WRAP)
+
+        /** 容忍 URL-safe 字母表与缺省 padding。 */
+        private fun unb64(value: String): ByteArray {
+            val normalized = value.replace('-', '+').replace('_', '/')
+            val padded = when (normalized.length % 4) {
+                2 -> "$normalized=="
+                3 -> "$normalized="
+                else -> normalized
+            }
+            return Base64.decode(padded, Base64.DEFAULT)
+        }
 
         /** 宿主 HTTP：脚本的 http.get / http.post 最终落到这里。 */
         private fun httpRequest(
             method: String,
             url: String,
             headersJson: String,
-            body: String?,
+            body: String,
         ): String {
             val conn = (URL(url).openConnection() as HttpURLConnection).apply {
                 requestMethod = method
@@ -171,7 +191,7 @@ class AltSourceEngine private constructor(
                     for (k in h.keys()) conn.setRequestProperty(k, h.optString(k))
                 }
             }
-            if (!body.isNullOrEmpty() && method != "GET") {
+            if (body.isNotEmpty() && method != "GET") {
                 conn.doOutput = true
                 conn.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
             }
@@ -201,6 +221,10 @@ class AltSourceEngine private constructor(
                 .put("body", text)
                 .toString()
         }
+
+        private fun Array<Any?>.string(index: Int): String =
+            (getOrNull(index) as? String)
+                ?: throw IllegalArgumentException("第${index + 1}个参数必须是字符串")
 
         /** JS 字符串字面量：用 JSON 转义，避免引号/换行破坏表达式。 */
         private fun jsString(s: String): String = JSONObject.quote(s)
@@ -252,7 +276,9 @@ class AltSourceEngine private constructor(
                 return o.optString("url").takeIf { it.startsWith("http") }
                     ?: throw IllegalStateException("备用音源未返回音频地址")
             }
-            val s = if (trimmed.startsWith("\"")) JSONArray("[$trimmed]").optString(0) else trimmed
+            val s = if (trimmed.startsWith("\"")) {
+                JSONArray("[$trimmed]").optString(0)
+            } else trimmed
             if (!s.startsWith("http")) throw IllegalStateException("备用音源未返回音频地址")
             return s
         }
