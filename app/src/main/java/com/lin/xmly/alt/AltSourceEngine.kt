@@ -80,6 +80,7 @@ class AltSourceEngine private constructor(
             withContext(dispatcher) {
                 defineBindings(quickJs, http)
                 quickJs.evaluate<Unit>(readAsset(context, PRELUDE_ASSET), PRELUDE_ASSET)
+                android.util.Log.d("AltSource", "prelude 加载完成")
                 // 每个源运行在独立的作用域里：包一层 IIFE，避免多个脚本的顶层变量互相污染，
                 // 同时在注册时把源对象收进 prelude 的 __sources 表。
                 for ((asset, expectedId) in listOf(FANQIE_ASSET to FANQIE_ID) + EXTRA_SOURCES) {
@@ -90,6 +91,7 @@ class AltSourceEngine private constructor(
                     )
                     val info = quickJs.evaluate<String?>("__sourceInfo('$expectedId')")
                         ?: throw IllegalStateException("备用音源 $asset 未注册 $expectedId")
+                    android.util.Log.d("AltSource", "源 $asset 注册检查: $info")
                     if (JSONObject(info).optString("id") != expectedId) {
                         throw IllegalStateException("备用音源 $asset 注册 id 不匹配")
                     }

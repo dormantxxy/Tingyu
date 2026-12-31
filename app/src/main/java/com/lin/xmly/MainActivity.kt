@@ -184,12 +184,14 @@ class MainActivity : ComponentActivity() {
         player = PlayerController(this)
         // 离线缓存优先：命中本地文件直接播，断网也能听
         player.resolveUrl = { track ->
+            android.util.Log.d("AltSource", "resolveUrl track=${track.id} order=${track.order} album=${track.albumTitle} enabled=${settingsStore.altSourceEnabled}")
             val local = downloadStore.localUri(track.id)
             // 备用音源：开关打开时先用番茄畅听解析，成功就直接播，
             // 失败再回落到喜马拉雅官方链路（付费集在官方侧本来就拿不到地址）。
             val alt = if (settingsStore.altSourceEnabled) {
                 altSourceResolver.resolve(track.albumTitle, track.order)
             } else null
+            android.util.Log.d("AltSource", "resolve 结果: ${if (alt == null) "null" else alt.take(80)}")
             when {
                 alt != null -> alt
                 local == null -> api.resolvePlayUrl(track)
