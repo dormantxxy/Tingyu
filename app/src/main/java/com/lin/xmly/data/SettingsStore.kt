@@ -53,6 +53,15 @@ class SettingsStore(context: Context) {
         set(value) = prefs.edit().putString(KEY_AUDIO_EFFECT, value.name).apply()
 
     /**
+     * 备用音源（番茄畅听）：开启后播放地址优先从番茄畅听源解析，
+     * 喜马拉雅账号无权限的付费/VIP 集也能听到。
+     * 由设置页「播放 → 备用音源」的切换按钮控制，默认关。
+     */
+    var altSourceEnabled: Boolean
+        get() = prefs.getBoolean(KEY_ALT_SOURCE, false)
+        set(value) = prefs.edit().putBoolean(KEY_ALT_SOURCE, value).apply()
+
+    /**
      * 每本专辑独立的跳过片头/片尾（2026-12-29 lin 要求：每本书片头
      * 片尾不一样，设置放播放页、按专辑存）。没设过的专辑默认关，
      * 不继承旧全局值——全局值套到每本书正是要改掉的问题。
@@ -157,6 +166,7 @@ class SettingsStore(context: Context) {
     private companion object {
         const val KEY_QUALITY = "audio_quality"
         const val KEY_AUDIO_EFFECT = "audio_effect_preset"
+        const val KEY_ALT_SOURCE = "alt_source_enabled"
         const val KEY_DIAGNOSTICS_LOG = "diagnostics_log_enabled"
         const val KEY_CLOUD_WRITEBACK = "cloud_progress_writeback_enabled"
         const val KEY_SYNC_DEVICE_ID = "progress_sync_device_id"

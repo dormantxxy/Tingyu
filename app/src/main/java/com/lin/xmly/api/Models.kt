@@ -34,6 +34,8 @@ data class Track(
     val coverUrl: String? = null,
     val albumTitle: String? = null,
     val anchorName: String? = null,
+    /** 集序号（接口 index 字段，从 1 起）；备用音源按它对齐章节。 */
+    val order: Int = 0,
 )
 
 data class UserProfile(

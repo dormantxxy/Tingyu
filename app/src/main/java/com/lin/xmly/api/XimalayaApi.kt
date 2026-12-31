@@ -1192,6 +1192,8 @@ class XimalayaApi(
                     isPaid = optBooleanLenient(o, "isPaid", false),
                     coverUrl = extractCoverUrl(o),
                     albumTitle = o.optString("albumName").ifBlank { null },
+                    // 集序号：接口字段 index（1 起），备用音源按它对齐番茄的 order。
+                    order = o.optInt("index").takeIf { it > 0 } ?: (i + 1),
                 )
             )
         }

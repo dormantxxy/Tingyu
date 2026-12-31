@@ -105,6 +105,8 @@ fun SettingsScreen(
     cloudWritebackStatus: String = "已打开：播放进度会同步回官方云端历史",
     duckNotifications: Boolean = false,
     onDuckNotifications: ((Boolean) -> Unit)? = null,
+    altSourceEnabled: Boolean = false,
+    onAltSourceEnabled: ((Boolean) -> Unit)? = null,
     bottomInset: androidx.compose.ui.unit.Dp = 190.dp,
     onBack: () -> Unit,
 ) {
@@ -139,6 +141,11 @@ fun SettingsScreen(
                 SettingsDivider()
                 SwitchSetting("通知时继续播放", "普通通知只降低音量，来电仍暂停",
                     duckNotifications, onDuckNotifications)
+                SettingsDivider()
+                SwitchSetting("备用音源（番茄畅听）",
+                    if (altSourceEnabled) "播放时优先用番茄畅听解析，付费/VIP 集也能听"
+                    else "打开后付费/VIP 集自动换番茄畅听源播放",
+                    altSourceEnabled, onAltSourceEnabled)
             }
             SettingsGroup("外观与阅读") {
                 ChoiceSetting("主题模式", themeMode, themeOptions, onThemeMode)

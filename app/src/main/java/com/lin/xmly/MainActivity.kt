@@ -142,6 +142,8 @@ class MainActivity : ComponentActivity() {
         val searchHistoryStore = SearchHistoryStore(this)
         val playlistStore = PlaylistStore(this)
         val downloadStore = DownloadStore.get(this)
+        // 备用音源（番茄畅听）：设置页开关打开后，播放地址优先走它解析。
+        val altSourceResolver = com.lin.xmly.alt.AltSourceResolver(this)
         val api = XimalayaApi(
             cookieProvider = { cookieStore.cookie },
             qualityProvider = { settingsStore.quality },
@@ -183,7 +185,13 @@ class MainActivity : ComponentActivity() {
         // 离线缓存优先：命中本地文件直接播，断网也能听
         player.resolveUrl = { track ->
             val local = downloadStore.localUri(track.id)
+            // 备用音源：开关打开时先用番茄畅听解析，成功就直接播，
+            // 失败再回落到喜马拉雅官方链路（付费集在官方侧本来就拿不到地址）。
+            val alt = if (settingsStore.altSourceEnabled) {
+                altSourceResolver.resolve(track.albumTitle, track.order)
+            } else null
             when {
+                alt != null -> alt
                 local == null -> api.resolvePlayUrl(track)
                 downloadStore.cachedQuality(track.id) == settingsStore.quality -> local
                 // 缓存是旧音质档：优先在线新档，断网/失败再兜底旧缓存。
@@ -516,6 +524,7 @@ internal fun AppRoot(
         mutableStateOf(settingsStore?.quality ?: com.lin.xmly.data.AudioQuality.HIGH)
     }
     var duckNotifications by remember { mutableStateOf(settingsStore?.duckNotifications ?: false) }
+    var altSourceEnabled by remember { mutableStateOf(settingsStore?.altSourceEnabled ?: false) }
     var audioEffect by remember {
         mutableStateOf(
             settingsStore?.audioEffect ?: com.lin.xmly.data.AudioEffectPreset.OFF
@@ -2036,6 +2045,11 @@ internal fun AppRoot(
                         settingsStore?.duckNotifications = enabled
                         duckNotifications = enabled
                         com.lin.xmly.player.PlayerQueueBridge.applyNotificationFocus?.invoke(enabled)
+                    },
+                    altSourceEnabled = altSourceEnabled,
+                    onAltSourceEnabled = { enabled ->
+                        settingsStore?.altSourceEnabled = enabled
+                        altSourceEnabled = enabled
                     },
                     audioEffect = audioEffect,
                     onAudioEffect = {
