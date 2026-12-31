@@ -79,11 +79,18 @@ class AltSourceEngine private constructor(
         /** 全局单例：脚本加载一次复用，避免每集都新建沙箱。 */
         @Volatile
         private var instance: AltSourceEngine? = null
+        private val initLock = kotlinx.coroutines.sync.Mutex()
 
         suspend fun get(context: Context): AltSourceEngine {
             instance?.let { return it }
-            return synchronized(this) {
-                instance ?: create(context.applicationContext).also { instance = it }
+            initLock.lock()
+            try {
+                instance?.let { return it }
+                val created = create(context.applicationContext)
+                instance = created
+                return created
+            } finally {
+                initLock.unlock()
             }
         }
 
