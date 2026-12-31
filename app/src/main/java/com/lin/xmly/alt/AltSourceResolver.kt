@@ -83,12 +83,17 @@ class AltSourceResolver(private val context: Context) {
     ): AltChapter {
         val epCore = episodeTitle?.let { chapterCore(it) }.orEmpty()
         if (epCore.length >= 3) {
-            // 在 order 附近 ±3 集窗口内找标题最像的，避免同系列跨季重名串集
-            val window = chapters.filter { kotlin.math.abs(it.order - order) <= 3 }
-                .ifEmpty { chapters }
-            val best = window.maxByOrNull { similarity(epCore, chapterCore(it.title)) }
-            if (best != null && similarity(epCore, chapterCore(best.title)) >= 0.45) {
-                return best
+            // 先在 order 附近 ±5 集窗口找；找不到再全书找标题最像的，
+            // 这样即使两本书目录结构不同（片花/多部合并）也能对上正确章节。
+            val windows = listOf(
+                chapters.filter { kotlin.math.abs(it.order - order) <= 5 },
+                chapters,
+            )
+            for (window in windows) {
+                if (window.isEmpty()) continue
+                val best = window.maxByOrNull { similarity(epCore, chapterCore(it.title)) }
+                val score = if (best != null) similarity(epCore, chapterCore(best.title)) else 0.0
+                if (best != null && score >= 0.30) return best
             }
         }
         return chapters.firstOrNull { it.order == order }
@@ -107,11 +112,15 @@ class AltSourceResolver(private val context: Context) {
     private fun normalize(s: String): String =
         s.replace(Regex("[^\\u4e00-\\u9fa5a-zA-Z0-9]"), "").lowercase()
 
-    /** 主书名：按 | ｜ 分隔符取第一段，去掉书名号与括号补充。 */
+    /** 主书名：按 | ｜ 丨 等分隔符取第一段，提取《》内书名，去掉括号补充。 */
     private fun mainTitle(albumTitle: String): String {
-        var s = albumTitle.split(Regex("[|｜]")).firstOrNull().orEmpty()
+        var s = albumTitle.split(Regex("[|｜丨│]")).firstOrNull().orEmpty()
+        val bracket = Regex("""《([^》]{2,20})》""").find(s)
+        if (bracket != null) return bracket.groupValues[1].trim()
         s = s.replace(Regex("""[（(【\[].*?[）)】\]]"""), "")
         s = s.replace(Regex("""[《》]"""), "")
+        // 去掉「合集」「全X季」等尾巴，保留核心书名
+        s = s.replace(Regex("""(合集|全\d+季|第[一二三四五六七八九十\d]+部).*$"""), "")
         return s.trim().ifBlank { albumTitle.trim() }
     }
 
@@ -135,16 +144,27 @@ class AltSourceResolver(private val context: Context) {
         albumTitle: String,
     ): AltBook? {
         val keyword = normalize(mainTitle(albumTitle))
+        if (keyword.length < 2) return null
         val params = JSONObject().put("keyword", keyword).put("page", 1).put("limit", 20)
         val raw = engine.invokeStage(sourceId, "search", params.toString())
         val books = parseBooks(raw)
         if (books.isEmpty()) return null
         val exact = books.firstOrNull { normalize(it.title) == keyword }
         if (exact != null) return exact
+        // 包含关系且相似度达标才接受，避免「鬼吹灯」串到「鬼吹灯原创解读」
         val contained = books
-            .filter { normalize(it.title).contains(keyword) || keyword.contains(normalize(it.title)) }
+            .filter {
+                val n = normalize(it.title)
+                (n.contains(keyword) || keyword.contains(n)) &&
+                    similarity(n, keyword) >= 0.35
+            }
             .maxByOrNull { it.count }
-        return contained ?: books.first()
+        if (contained != null) return contained
+        val near = books
+            .map { it to similarity(normalize(it.title), keyword) }
+            .filter { it.second >= 0.55 }
+            .maxByOrNull { it.second }
+        return near?.first
     }
 
     private suspend fun invokeChapters(
