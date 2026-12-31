@@ -1170,6 +1170,13 @@ class XimalayaApi(
 
     // ---- 内部 ----
 
+    /** 从集标题提取「第NNN集 / 第NNN章 / 第NNN话 / NN」的集序号，失败返回 null。 */
+    internal fun extractEpisodeOrder(title: String): Int? {
+        val m = Regex("""第\s*(\d{1,5})\s*[集章话回期节]""").find(title)
+            ?: Regex("""(?:^|[\s\-—_|｜])\s*(\d{1,4})\s*(?:[.\-—_\s]|$)""").find(title)
+        return m?.groupValues?.getOrNull(1)?.toIntOrNull()?.takeIf { it > 0 }
+    }
+
     internal fun parseShowTracks(arr: JSONArray, fallbackAlbumId: Long): List<Track> = buildList {
         for (i in 0 until arr.length()) {
             val o = arr.optJSONObject(i) ?: continue
@@ -1192,8 +1199,10 @@ class XimalayaApi(
                     isPaid = optBooleanLenient(o, "isPaid", false),
                     coverUrl = extractCoverUrl(o),
                     albumTitle = o.optString("albumName").ifBlank { null },
-                    // 集序号：接口字段 index（1 起），备用音源按它对齐番茄的 order。
-                    order = o.optInt("index").takeIf { it > 0 } ?: (i + 1),
+                    // 集序号：优先从标题「第NNN集」提取（与番茄目录的 order 同义），
+                    // 接口 index 在合集/多季专辑里会是全局序号，和界面显示对不上。
+                    order = extractEpisodeOrder(cleanText(firstNonBlank(o, "trackName", "trackTitle", "title").orEmpty()))
+                        ?: o.optInt("index").takeIf { it > 0 } ?: (i + 1),
                 )
             )
         }

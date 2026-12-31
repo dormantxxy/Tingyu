@@ -6,31 +6,31 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 /**
- * 备用音源解析器：把喜马拉雅的一集（专辑名 + 集序号）映射到第三方音频直链。
+ * 备用音源解析器：把喜马拉雅的一集映射到第三方音频直链。
  *
  * 降级链：番茄畅听（fanqie_pro）→ 懒人听书（l）→ 返回 null，由调用方回落到喜马拉雅官方。
- * 番茄失败时自动切懒人；番茄成功一次后，后续集优先继续用番茄（避免每集都试错）。
+ * 番茄成功一次后，后续集优先继续用番茄，减少无谓切换。
  *
- * 匹配策略：专辑标题归一化后精确匹配 > 包含匹配且集数最多 > 搜索第一条。
- * 章节按 `order`（集序号）对齐；越界取最后一集兜底。
+ * 匹配策略：
+ * 1. 专辑标题先提取主书名（按 | ｜ 《》 等切分），归一化后精确匹配 > 包含匹配 > 第一条；
+ * 2. 章节优先按「集标题相似度」对齐（去掉第NNN集/片花等前缀后比对汉字），
+ *    相似度不足再退回集序号对齐；这样两本书目录结构不同也不会串集。
  */
 class AltSourceResolver(private val context: Context) {
 
     private suspend fun getEngine(): AltSourceEngine = AltSourceEngine.get(context)
 
-    /** 缓存每个源每本书的章节列表，避免每集都重新拉全量目录。 */
     private val chapterCache = mutableMapOf<Pair<String, String>, List<AltChapter>>()
     private val bookCache = mutableMapOf<Pair<String, String>, AltBook>()
 
-    /** 上次成功的源：成功一次后后续集优先用它，减少无谓切换。 */
     @Volatile
     private var preferredSource: String = "fanqie_pro"
 
-    suspend fun resolve(albumTitle: String?, order: Int): String? {
+    suspend fun resolve(albumTitle: String?, order: Int, episodeTitle: String? = null): String? {
         if (albumTitle.isNullOrBlank() || order <= 0) return null
         val sources = listOf(preferredSource, "fanqie_pro", "l").distinct()
         for (sourceId in sources) {
-            val url = runCatching { resolveFrom(sourceId, albumTitle, order) }
+            val url = runCatching { resolveFrom(sourceId, albumTitle, order, episodeTitle) }
                 .onFailure { e ->
                     if (e is CancellationException) throw e
                     android.util.Log.w("AltSource", "[$sourceId] 解析失败: ${e.message}")
@@ -44,7 +44,12 @@ class AltSourceResolver(private val context: Context) {
         return null
     }
 
-    private suspend fun resolveFrom(sourceId: String, albumTitle: String, order: Int): String? {
+    private suspend fun resolveFrom(
+        sourceId: String,
+        albumTitle: String,
+        order: Int,
+        episodeTitle: String?,
+    ): String? {
         val engine = getEngine()
         val cacheKey = sourceId to albumTitle
         val book = bookCache[cacheKey] ?: pickBook(engine, sourceId, albumTitle).also {
@@ -55,10 +60,13 @@ class AltSourceResolver(private val context: Context) {
             chapterCache[chaptersKey] = it
         }
         if (chapters.isEmpty()) return null
-        val target = chapters.firstOrNull { it.order == order }
-            ?: chapters.getOrNull(order - 1)
-            ?: chapters.lastOrNull()
-            ?: return null
+
+        val target = pickChapter(chapters, order, episodeTitle)
+        android.util.Log.d(
+            "AltSource",
+            "[$sourceId] 书名=${book.title} 章节=${target.title}(order=${target.order}) " +
+                "本集=$episodeTitle(请求order=$order)",
+        )
         val audioParams = JSONObject()
             .put("bookId", book.id)
             .put("chapterId", target.id)
@@ -67,12 +75,66 @@ class AltSourceResolver(private val context: Context) {
         return parseAudio(raw)
     }
 
+    /** 章节对齐：优先按标题相似度，其次按 order。 */
+    private fun pickChapter(
+        chapters: List<AltChapter>,
+        order: Int,
+        episodeTitle: String?,
+    ): AltChapter {
+        val epCore = episodeTitle?.let { chapterCore(it) }.orEmpty()
+        if (epCore.length >= 3) {
+            // 在 order 附近 ±3 集窗口内找标题最像的，避免同系列跨季重名串集
+            val window = chapters.filter { kotlin.math.abs(it.order - order) <= 3 }
+                .ifEmpty { chapters }
+            val best = window.maxByOrNull { similarity(epCore, chapterCore(it.title)) }
+            if (best != null && similarity(epCore, chapterCore(best.title)) >= 0.45) {
+                return best
+            }
+        }
+        return chapters.firstOrNull { it.order == order }
+            ?: chapters.getOrNull(order - 1)
+            ?: chapters.last()
+    }
+
+    /** 去掉「第NNN集」「片花」等前缀与标点，只留汉字数字字母用于相似度比对。 */
+    private fun chapterCore(title: String): String {
+        var s = title.replace(Regex("""第\s*\d{1,5}\s*[集章话回期节]"""), "")
+        s = s.replace(Regex("""[（(【\[].*?[）)】\]]"""), "")
+        return normalize(s)
+    }
+
+    /** 归一化：只留汉字数字字母。 */
+    private fun normalize(s: String): String =
+        s.replace(Regex("[^\\u4e00-\\u9fa5a-zA-Z0-9]"), "").lowercase()
+
+    /** 主书名：按 | ｜ 分隔符取第一段，去掉书名号与括号补充。 */
+    private fun mainTitle(albumTitle: String): String {
+        var s = albumTitle.split(Regex("[|｜]")).firstOrNull().orEmpty()
+        s = s.replace(Regex("""[（(【\[].*?[）)】\]]"""), "")
+        s = s.replace(Regex("""[《》]"""), "")
+        return s.trim().ifBlank { albumTitle.trim() }
+    }
+
+    /** 二元 gram Jaccard 相似度。 */
+    private fun similarity(a: String, b: String): Double {
+        if (a.isEmpty() || b.isEmpty()) return 0.0
+        if (a == b) return 1.0
+        val ga = bigrams(a)
+        val gb = bigrams(b)
+        val intersection = ga.count { it in gb }
+        val union = ga.size + gb.size - intersection
+        return if (union == 0) 0.0 else intersection.toDouble() / union
+    }
+
+    private fun bigrams(s: String): Set<String> =
+        (0 until s.length - 1).mapTo(HashSet()) { s.substring(it, it + 2) }
+
     private suspend fun pickBook(
         engine: AltSourceEngine,
         sourceId: String,
         albumTitle: String,
     ): AltBook? {
-        val keyword = normalize(albumTitle)
+        val keyword = normalize(mainTitle(albumTitle))
         val params = JSONObject().put("keyword", keyword).put("page", 1).put("limit", 20)
         val raw = engine.invokeStage(sourceId, "search", params.toString())
         val books = parseBooks(raw)
@@ -92,11 +154,6 @@ class AltSourceResolver(private val context: Context) {
     ): List<AltChapter> {
         val params = JSONObject().put("bookId", bookId).put("page", 1).put("size", 0)
         return parseChapters(engine.invokeStage(sourceId, "chapters", params.toString()))
-    }
-
-    private fun normalize(s: String): String {
-        val noBracket = s.replace(Regex("[（(【\\[].*?[）)】\\]]"), "")
-        return noBracket.replace(Regex("[^\\u4e00-\\u9fa5a-zA-Z0-9]"), "").lowercase()
     }
 
     private fun parseBooks(raw: String): List<AltBook> {
