@@ -962,16 +962,17 @@ fun PlayerScreen(
     val base = XmlyColors.Bg
     val backdrop = remember(artwork, screen, base) { PlayerBackdrop(artwork, screen, base) }
     val density = androidx.compose.ui.platform.LocalDensity.current
-    val dismissThresholdPx = with(density) { 140.dp.toPx() }
+    val dismissThresholdPx = with(density) { 200.dp.toPx() }
+    val fullDragPx = with(density) { 820.dp.toPx() }
     val dragState = rememberUpdatedState(Pair(onDragDismissProgress, onDragDismiss))
 
-    // 下拉跟手收回：在封面/控制区接管向下手势，实时上报位移比例；
-    // 松手过阈值直接回调外层收回，否则回弹到 0。
+    // 下拉跟手收回：全程 1:1 跟手可滑到最底，带轻微阻尼（越往下拉越沉），
+    // 松手时超过阈值才关闭，否则回弹。
     val dragModifier = Modifier.pointerInput(Unit) {
         awaitEachGesture {
             val down = awaitFirstDown(requireUnconsumed = false)
             val pointerId = down.id
-            var totalY = 0f
+            var rawY = 0f
             var tracking = false
             while (true) {
                 val event = awaitPointerEvent(PointerEventPass.Initial)
@@ -980,14 +981,17 @@ fun PlayerScreen(
                 val dy = change.position.y - change.previousPosition.y
                 if (!tracking && dy > 0f) {
                     val dx = change.position.x - change.previousPosition.x
-                    tracking = kotlin.math.abs(dx) < kotlin.math.abs(dy) * 1.2f
+                    tracking = kotlin.math.abs(dx) < kotlin.math.abs(dy) * 1.4f
                 }
                 if (tracking) {
-                    totalY = (totalY + dy).coerceAtLeast(0f)
-                    dragState.value.first?.invoke((totalY / dismissThresholdPx).coerceIn(0f, 1f))
+                    rawY = (rawY + dy).coerceIn(0f, fullDragPx)
+                    // 轻阻尼：前段近乎 1:1 跟手，越往下拉越沉，末端仍能到 1.0 滑到最底
+                    val t = (rawY / fullDragPx).coerceIn(0f, 1f)
+                    val eased = t - 0.12f * t * (1f - t)
+                    dragState.value.first?.invoke(eased.coerceIn(0f, 1f))
                 }
             }
-            if (totalY >= dismissThresholdPx) {
+            if (rawY >= dismissThresholdPx) {
                 dragState.value.second?.invoke()
             } else {
                 dragState.value.first?.invoke(0f)
@@ -1019,7 +1023,6 @@ fun PlayerScreen(
                     modifier = Modifier.fillMaxWidth().weight(1f).padding(horizontal = playerMargin),
                     horizontalAlignment = Alignment.CenterHorizontally,
                 ) {
-                    Spacer(Modifier.height(8.dp))
                     Row(Modifier.fillMaxWidth().statusBarsPadding(), verticalAlignment = Alignment.CenterVertically) {
                         GlassCircleButton(onClick = onBack) {
                             val ink = XmlyColors.TextPrimary

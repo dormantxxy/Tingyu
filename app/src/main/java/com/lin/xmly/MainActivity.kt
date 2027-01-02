@@ -2233,10 +2233,9 @@ internal fun AppRoot(
             )
             val r = (route as Route.Player)
             val cardRadius = (26.dp + 12.dp * dragEase)
-            val dismissPx = with(LocalDensity.current) { 620.dp.toPx() }
+            val dismissPx = with(LocalDensity.current) { 820.dp.toPx() }
             Box(
                 Modifier.fillMaxSize()
-                    .padding(top = 12.dp)
                     .offset { androidx.compose.ui.unit.IntOffset(0, (playerDismissProgress * dismissPx).toInt().coerceAtLeast(0)) }
                     .graphicsLayer {
                         val sc = 1f - 0.055f * dragEase
