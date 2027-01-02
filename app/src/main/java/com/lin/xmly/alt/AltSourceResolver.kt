@@ -1,6 +1,8 @@
 package com.lin.xmly.alt
 
 import android.content.Context
+import com.lin.xmly.data.SettingsStore
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.CancellationException
 import org.json.JSONArray
 import org.json.JSONObject
@@ -23,24 +25,26 @@ class AltSourceResolver(private val context: Context) {
     private val chapterCache = mutableMapOf<Pair<String, String>, List<AltChapter>>()
     private val bookCache = mutableMapOf<Pair<String, String>, AltBook>()
 
-    @Volatile
-    private var preferredSource: String = "fanqie_pro"
+    private val settings = SettingsStore(context.applicationContext)
 
     suspend fun resolve(albumTitle: String?, order: Int, episodeTitle: String? = null): String? {
         if (albumTitle.isNullOrBlank()) return null
-        // 旧版队列快照没有持久化 order，恢复后 order=0；
-        // 允许只靠集标题相似度对齐章节，不再直接失败回落官方权限地址。
-        val sources = listOf(preferredSource, "fanqie_pro", "l").distinct()
+        // 上次成功的源排第一：番茄成功就优先番茄，懒人成功就优先懒人。
+        val sources = listOf(settings.preferredAltSource, "fanqie_pro", "l").distinct()
         for (sourceId in sources) {
-            val url = runCatching { resolveFrom(sourceId, albumTitle, order, episodeTitle) }
-                .onFailure { e ->
-                    if (e is CancellationException) throw e
-                    android.util.Log.w("AltSource", "[$sourceId] 解析失败: ${e.message}")
+            // 每个源失败重试一次
+            repeat(2) { attempt ->
+                if (attempt > 0) delay(300L)
+                val url = runCatching { resolveFrom(sourceId, albumTitle, order, episodeTitle) }
+                    .onFailure { e ->
+                        if (e is CancellationException) throw e
+                        android.util.Log.w("AltSource", "[$sourceId] 第${attempt + 1}次解析失败: ${e.message}")
+                    }
+                    .getOrNull()
+                if (!url.isNullOrBlank()) {
+                    settings.preferredAltSource = sourceId
+                    return url
                 }
-                .getOrNull()
-            if (!url.isNullOrBlank()) {
-                preferredSource = sourceId
-                return url
             }
         }
         return null
@@ -236,6 +240,5 @@ class AltSourceResolver(private val context: Context) {
     fun clearCache() {
         chapterCache.clear()
         bookCache.clear()
-        preferredSource = "fanqie_pro"
     }
 }

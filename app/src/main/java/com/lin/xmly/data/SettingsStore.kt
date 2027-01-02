@@ -54,6 +54,11 @@ class SettingsStore(context: Context) {
         get() = prefs.getBoolean(KEY_ALT_SOURCE, false)
         set(value) = prefs.edit().putBoolean(KEY_ALT_SOURCE, value).apply()
 
+    /** 上次成功解析的备用源（fanqie_pro / l），下次优先用它。 */
+    var preferredAltSource: String
+        get() = prefs.getString(KEY_PREFERRED_ALT_SOURCE, "fanqie_pro") ?: "fanqie_pro"
+        set(value) { prefs.edit().putString(KEY_PREFERRED_ALT_SOURCE, value).apply() }
+
     /**
      * 每本专辑独立的跳过片头/片尾（2026-12-29 lin 要求：每本书片头
      * 片尾不一样，设置放播放页、按专辑存）。没设过的专辑默认关，
@@ -160,6 +165,7 @@ class SettingsStore(context: Context) {
         const val KEY_QUALITY = "audio_quality"
         const val KEY_AUDIO_EFFECT = "audio_effect_preset"
         const val KEY_ALT_SOURCE = "alt_source_enabled"
+        const val KEY_PREFERRED_ALT_SOURCE = "preferred_alt_source"
         const val KEY_DIAGNOSTICS_LOG = "diagnostics_log_enabled"
         const val KEY_CLOUD_WRITEBACK = "cloud_progress_writeback_enabled"
         const val KEY_SYNC_DEVICE_ID = "progress_sync_device_id"

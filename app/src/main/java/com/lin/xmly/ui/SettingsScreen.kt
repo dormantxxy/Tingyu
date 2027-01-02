@@ -134,9 +134,7 @@ fun SettingsScreen(
                 SwitchSetting("通知时继续播放", "普通通知只降低音量，来电仍暂停",
                     duckNotifications, onDuckNotifications)
                 SettingsDivider()
-                SwitchSetting("备用音源（番茄畅听）",
-                    if (altSourceEnabled) "播放时优先用番茄畅听解析，付费/VIP 集也能听"
-                    else "打开后付费/VIP 集自动换番茄畅听源播放",
+                SwitchSetting("备用音源", "番茄畅听，懒人听书兜底",
                     altSourceEnabled, onAltSourceEnabled)
             }
             SettingsGroup("外观与阅读") {
