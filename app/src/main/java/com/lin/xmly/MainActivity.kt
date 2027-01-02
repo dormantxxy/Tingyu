@@ -22,6 +22,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
@@ -349,8 +350,11 @@ internal fun AppRoot(
     var routeMotion by remember { mutableStateOf(RouteMotion.Fade) }
     // 播放页下拉跟手收回进度 0f..1f
     var playerDismissProgress by remember { mutableFloatStateOf(0f) }
+    // 播放页以浮层形式叠在底页之上，底页保持上一个非 Player 路由
+    var baseRoute by remember { mutableStateOf<Route>(Route.Home) }
     fun navigate(to: Route, motion: RouteMotion) {
         routeMotion = motion
+        if (to !is Route.Player) baseRoute = to
         route = to
         val label = routeLabel(to)
         DiagnosticsLog.record("页面", label)
@@ -371,7 +375,7 @@ internal fun AppRoot(
     // 系统返回与界面返回同动画：播放器收起、专辑页退回来源页
     fun collapsePlayer() {
         playerDismissProgress = 0f
-        navigate((route as Route.Player).returnTo, RouteMotion.PlayerCollapse)
+        navigate(baseRoute, RouteMotion.PlayerCollapse)
     }
     BackHandler(enabled = route is Route.Player) {
         collapsePlayer()
@@ -1762,18 +1766,16 @@ internal fun AppRoot(
 
     val overlayDensity = androidx.compose.ui.platform.LocalDensity.current
     Box(Modifier.fillMaxSize().background(XmlyColors.Bg)) {
-        val playerDragFraction = if (route is Route.Player) playerDismissProgress else 0f
-        val playerDismissPx = with(LocalDensity.current) { 240.dp.toPx() }
-        Box(
-            Modifier.fillMaxSize()
+        val showPlayer = route is Route.Player
+        val dragEase = 1f - (1f - playerDismissProgress) * (1f - playerDismissProgress)
+        RouteTransition(targetState = if (showPlayer) baseRoute else route, motion = routeMotion,
+            modifier = Modifier.fillMaxSize()
                 .graphicsLayer {
-                    translationY = playerDragFraction * playerDismissPx
-                    scaleX = 1f - 0.04f * playerDragFraction
-                    scaleY = scaleX
+                    val s = if (showPlayer) 1f - 0.05f * dragEase else 1f
+                    scaleX = s; scaleY = s
                 }
-        ) {
-        RouteTransition(targetState = route, motion = routeMotion,
-            modifier = Modifier.fillMaxSize()) { currentRoute ->
+                .then(if (showPlayer && dragEase > 0.01f) Modifier.clip(RoundedCornerShape(22.dp * dragEase)) else Modifier)
+        ) { currentRoute ->
             when (val r = currentRoute) {
                 Route.Home -> libraryState.SaveableStateProvider("home") {
                     HomeScreen(
@@ -1990,70 +1992,6 @@ internal fun AppRoot(
                     bottomInset = bottomOverlayHeight,
                     onRetryTracks = { openAlbum(detailAlbum ?: r.album, r.returnTo) },
                 )
-                is Route.Player -> PlayerScreen(
-                    player,
-                    onBack = { collapsePlayer() },
-                    onDragDismissProgress = { playerDismissProgress = it },
-                    onDragDismiss = { collapsePlayer() },
-                    onOpenComments = player.currentTrack?.let { track ->
-                        { openComments(track.title, null, track.id, r) }
-                    },
-                    currentCached = player.currentTrack?.let {
-                        downloadStore?.isCached(it.id) == true
-                    } ?: false,
-                    currentDownloadProgress = player.currentTrack?.let {
-                        downloadStore?.progress?.get(it.id)
-                    },
-                    onToggleCacheCurrent = player.currentTrack?.let { track ->
-                        { toggleDownload(track, player.currentAlbumTitle, player.currentCoverUrl) }
-                    },
-                    onOpenAlbum = player.currentTrack
-                        ?.takeIf { it.albumId > 0 }
-                        ?.let { track ->
-                            {
-                                openAlbum(
-                                    Album(
-                                        id = track.albumId,
-                                        title = player.currentAlbumTitle.ifBlank {
-                                            track.albumTitle.orEmpty()
-                                        },
-                                        coverUrl = player.currentCoverUrl,
-                                        anchorName = track.anchorName,
-                                        intro = null,
-                                        playCount = 0,
-                                        trackCount = 0,
-                                        isPaid = false,
-                                    ),
-                                    returnToOverride = r,
-                                )
-                            }
-                        },
-                    onAddCurrentToPlaylist = player.currentTrack?.let { track ->
-                        {
-                            openAddToPlaylist(
-                                track, player.currentAlbumTitle, player.currentCoverUrl,
-                            )
-                        }
-                    },
-                    skipIntroSec = albumSkip.introSec,
-                    onSkipIntroSec = player.currentTrack
-                        ?.takeIf { it.albumId > 0 }
-                        ?.let { track ->
-                            { sec: Int ->
-                                albumSkip = albumSkip.copy(introSec = sec)
-                                settingsStore?.setAlbumSkipIntro(track.albumId, sec)
-                            }
-                        },
-                    skipOutroSec = albumSkip.outroSec,
-                    onSkipOutroSec = player.currentTrack
-                        ?.takeIf { it.albumId > 0 }
-                        ?.let { track ->
-                            { sec: Int ->
-                                albumSkip = albumSkip.copy(outroSec = sec)
-                                settingsStore?.setAlbumSkipOutro(track.albumId, sec)
-                            }
-                        },
-                )
                 Route.Settings -> SettingsScreen(
                     downloadStore = downloadStore,
                     themeMode = themeMode,
@@ -2206,7 +2144,6 @@ internal fun AppRoot(
                 }
             }
         }
-        }
         AnimatedVisibility(
             visible = route !is Route.Player,
             modifier = Modifier.align(Alignment.BottomCenter),
@@ -2273,6 +2210,99 @@ internal fun AppRoot(
                     playlistMessage = null
                 },
             )
+        }
+
+        // 播放页浮层：圆角常驻 26dp→38dp，顶部留 12dp 露出底页；
+        // 下拉跟手位移/微缩/阴影，底页在下面透出并同步缩放。
+        if (showPlayer) {
+            Box(
+                Modifier.fillMaxSize()
+                    .background(Color.Black.copy(alpha = 0.34f * dragEase))
+                    .clickable(interactionSource = remember { androidx.compose.foundation.interaction.MutableInteractionSource() },
+                        indication = null, onClick = { collapsePlayer() })
+            )
+            val r = (route as Route.Player)
+            val cardRadius = (26.dp + 12.dp * dragEase)
+            val dismissPx = with(LocalDensity.current) { 620.dp.toPx() }
+            Box(
+                Modifier.fillMaxSize()
+                    .padding(top = 12.dp)
+                    .offset { androidx.compose.ui.unit.IntOffset(0, (playerDismissProgress * dismissPx).toInt().coerceAtLeast(0)) }
+                    .graphicsLayer {
+                        val sc = 1f - 0.055f * dragEase
+                        scaleX = sc; scaleY = sc
+                        shadowElevation = (14.dp + 22.dp * dragEase).toPx()
+                        ambientShadowColor = Color.Black.copy(alpha = 0.35f)
+                        spotShadowColor = Color.Black.copy(alpha = 0.45f)
+                    }
+                    .clip(RoundedCornerShape(cardRadius))
+                    .background(XmlyColors.Bg)
+            ) {
+                PlayerScreen(
+                    player,
+                    onBack = { collapsePlayer() },
+                    onDragDismissProgress = { playerDismissProgress = it },
+                    onDragDismiss = { collapsePlayer() },
+                    onOpenComments = player.currentTrack?.let { track ->
+                        { openComments(track.title, null, track.id, r) }
+                    },
+                    currentCached = player.currentTrack?.let {
+                        downloadStore?.isCached(it.id) == true
+                    } ?: false,
+                    currentDownloadProgress = player.currentTrack?.let {
+                        downloadStore?.progress?.get(it.id)
+                    },
+                    onToggleCacheCurrent = player.currentTrack?.let { track ->
+                        { toggleDownload(track, player.currentAlbumTitle, player.currentCoverUrl) }
+                    },
+                    onOpenAlbum = player.currentTrack
+                        ?.takeIf { it.albumId > 0 }
+                        ?.let { track ->
+                            {
+                                openAlbum(
+                                    Album(
+                                        id = track.albumId,
+                                        title = player.currentAlbumTitle.ifBlank {
+                                            track.albumTitle.orEmpty()
+                                        },
+                                        coverUrl = player.currentCoverUrl,
+                                        anchorName = track.anchorName,
+                                        intro = null,
+                                        playCount = 0,
+                                        trackCount = 0,
+                                        isPaid = false,
+                                    ),
+                                    returnToOverride = r,
+                                )
+                            }
+                        },
+                    onAddCurrentToPlaylist = player.currentTrack?.let { track ->
+                        {
+                            openAddToPlaylist(
+                                track, player.currentAlbumTitle, player.currentCoverUrl,
+                            )
+                        }
+                    },
+                    skipIntroSec = albumSkip.introSec,
+                    onSkipIntroSec = player.currentTrack
+                        ?.takeIf { it.albumId > 0 }
+                        ?.let { track ->
+                            { sec: Int ->
+                                albumSkip = albumSkip.copy(introSec = sec)
+                                settingsStore?.setAlbumSkipIntro(track.albumId, sec)
+                            }
+                        },
+                    skipOutroSec = albumSkip.outroSec,
+                    onSkipOutroSec = player.currentTrack
+                        ?.takeIf { it.albumId > 0 }
+                        ?.let { track ->
+                            { sec: Int ->
+                                albumSkip = albumSkip.copy(outroSec = sec)
+                                settingsStore?.setAlbumSkipOutro(track.albumId, sec)
+                            }
+                        },
+                )
+            }
         }
 
         // 全局错误提示条：播放/缓存/补队列失败在当前页顶部可见，4 秒自动消失。
