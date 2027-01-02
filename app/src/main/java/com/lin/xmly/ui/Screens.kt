@@ -101,6 +101,7 @@ import com.lin.xmly.data.ThemeMode
 import com.lin.xmly.data.formatBytes
 import com.lin.xmly.player.PlayerController
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import top.yukonga.miuix.kmp.basic.Icon
 import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.icon.MiuixIcons
