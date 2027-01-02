@@ -148,6 +148,12 @@ class MainActivity : ComponentActivity() {
         val downloadStore = DownloadStore.get(this)
         // 备用音源（番茄畅听）：设置页开关打开后，播放地址优先走它解析。
         val altSourceResolver = com.lin.xmly.alt.AltSourceResolver(this)
+        // 播放服务自愈/后台切集/恢复重试时必须复用同一番茄源解析器，
+        // 否则冷启动先由服务按官方权限解析地址会失败，得手动点第一集才走 UI 的番茄源。
+        com.lin.xmly.player.PlayerQueueBridge.altSourceEnabledProvider = { settingsStore.altSourceEnabled }
+        com.lin.xmly.player.PlayerQueueBridge.resolveAltUrl = { track ->
+            altSourceResolver.resolve(track.albumTitle, track.order, track.title)
+        }
         val api = XimalayaApi(
             cookieProvider = { cookieStore.cookie },
             qualityProvider = { settingsStore.quality },
@@ -192,8 +198,11 @@ class MainActivity : ComponentActivity() {
             val local = downloadStore.localUri(track.id)
             // 备用音源：开关打开时先用番茄畅听解析，成功就直接播，
             // 失败再回落到喜马拉雅官方链路（付费集在官方侧本来就拿不到地址）。
+            val altOrder = track.order.takeIf { it > 0 }
+                ?: Regex("""第\s*(\d{1,5})\s*[集章话回期节]""").find(track.title)
+                    ?.groupValues?.get(1)?.toIntOrNull() ?: 0
             val alt = if (settingsStore.altSourceEnabled) {
-                altSourceResolver.resolve(track.albumTitle, track.order, track.title)
+                altSourceResolver.resolve(track.albumTitle, altOrder, track.title)
             } else null
             android.util.Log.d("AltSource", "resolve 结果: ${if (alt == null) "null" else alt.take(80)}")
             when {
@@ -1992,6 +2001,7 @@ internal fun AppRoot(
                     bottomInset = bottomOverlayHeight,
                     onRetryTracks = { openAlbum(detailAlbum ?: r.album, r.returnTo) },
                 )
+                is Route.Player -> Unit
                 Route.Settings -> SettingsScreen(
                     downloadStore = downloadStore,
                     themeMode = themeMode,

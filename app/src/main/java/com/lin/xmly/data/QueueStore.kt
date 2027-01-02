@@ -99,6 +99,7 @@ class QueueStore(context: Context) {
                 JSONObject()
                     .put("id", t.id).put("albumId", t.albumId)
                     .put("title", t.title).put("durationSec", t.durationSec)
+                    .put("order", t.order)
                     .put("isPaid", t.isPaid)
                     .put("coverUrl", t.coverUrl ?: "")
                     .put("albumTitle", t.albumTitle ?: "")
@@ -150,6 +151,7 @@ class QueueStore(context: Context) {
                             coverUrl = o.optString("coverUrl").ifBlank { null },
                             albumTitle = o.optString("albumTitle").ifBlank { null },
                             anchorName = o.optString("anchorName").ifBlank { null },
+                            order = o.optInt("order", 0),
                         )
                     )
                 }

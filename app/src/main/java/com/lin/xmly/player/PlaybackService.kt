@@ -484,10 +484,14 @@ class PlaybackService : MediaSessionService() {
                     qualityProvider = { settings.quality },
                 )
                 val url = try {
-                    if (deleteLocalCache) api.resolvePlayUrl(track)
-                    else downloadStore.localUri(track.id)
-                        ?.takeIf { downloadStore.cachedQuality(track.id) == settings.quality }
-                        ?: api.resolvePlayUrl(track)
+                    if (deleteLocalCache) {
+                        resolveWithAlt(track) ?: api.resolvePlayUrl(track)
+                    } else {
+                        resolveWithAlt(track)
+                            ?: downloadStore.localUri(track.id)
+                                ?.takeIf { downloadStore.cachedQuality(track.id) == settings.quality }
+                            ?: api.resolvePlayUrl(track)
+                    }
                 } catch (_: Exception) {
                     player.playWhenReady = false
                     revertSnapshotIfBad(track.id)
@@ -500,6 +504,13 @@ class PlaybackService : MediaSessionService() {
             }
         }
         return true
+    }
+
+    private suspend fun resolveWithAlt(track: Track): String? {
+        if (PlayerQueueBridge.altSourceEnabledProvider?.invoke() != true) return null
+        return runCatching { PlayerQueueBridge.resolveAltUrl?.invoke(track) }
+            .onFailure { android.util.Log.w("AltSource", "服务内番茄解析失败: ${it.message}") }
+            .getOrNull()
     }
 
     /** 把已解析地址的集装进播放器并起播，同步快照（commit）。 */
@@ -625,10 +636,10 @@ class PlaybackService : MediaSessionService() {
                 val url = try {
                     val local = downloadStore.localUri(track.id)
                     when {
-                        local == null -> api.resolvePlayUrl(track)
+                        local == null -> resolveWithAlt(track) ?: api.resolvePlayUrl(track)
                         downloadStore.cachedQuality(track.id) == settings.quality -> local
                         else -> try {
-                            api.resolvePlayUrl(track)
+                            resolveWithAlt(track) ?: api.resolvePlayUrl(track)
                         } catch (_: Exception) {
                             local
                         }
@@ -676,6 +687,8 @@ class PlaybackService : MediaSessionService() {
     override fun onDestroy() {
         PlayerQueueBridge.applyNotificationFocus = null
         PlayerQueueBridge.applyAudioEffect = null
+        PlayerQueueBridge.altSourceEnabledProvider = null
+        PlayerQueueBridge.resolveAltUrl = null
         audioEffects?.release()
         audioEffects = null
         PlayerQueueBridge.onNextFallback = null
@@ -702,6 +715,8 @@ internal fun accumulateDelta(current: Int, delta: Int): Int =
 
 /** UI 队列与播放服务的桥：系统媒体控件切集时回调 PlayerController。 */
 object PlayerQueueBridge {
+    var altSourceEnabledProvider: (() -> Boolean)? = null
+    var resolveAltUrl: (suspend (Track) -> String?)? = null
     @Volatile var onNext: (() -> Unit)? = null
     @Volatile var onPrev: (() -> Unit)? = null
     @Volatile var canNext: (() -> Boolean)? = null

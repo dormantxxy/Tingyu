@@ -27,7 +27,9 @@ class AltSourceResolver(private val context: Context) {
     private var preferredSource: String = "fanqie_pro"
 
     suspend fun resolve(albumTitle: String?, order: Int, episodeTitle: String? = null): String? {
-        if (albumTitle.isNullOrBlank() || order <= 0) return null
+        if (albumTitle.isNullOrBlank()) return null
+        // 旧版队列快照没有持久化 order，恢复后 order=0；
+        // 允许只靠集标题相似度对齐章节，不再直接失败回落官方权限地址。
         val sources = listOf(preferredSource, "fanqie_pro", "l").distinct()
         for (sourceId in sources) {
             val url = runCatching { resolveFrom(sourceId, albumTitle, order, episodeTitle) }

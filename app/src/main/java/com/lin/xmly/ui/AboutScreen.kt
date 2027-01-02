@@ -220,22 +220,21 @@ fun AboutScreen(
     }
 }
 
-/** 喜马拉雅大图标：官方红底白字 xmly logo。 */
+/** 喜马拉雅大图标：官方 APK 内 mipmap/ic_launcher 原图。 */
 @Composable
 private fun AboutAppIcon() {
     Box(
         Modifier.size(132.dp)
             .shadow(24.dp, RoundedCornerShape(34.dp), clip = false,
-                ambientColor = Color(0xFFFA2800).copy(alpha = 0.30f),
-                spotColor = Color(0xFFFA2800).copy(alpha = 0.40f))
-            .clip(RoundedCornerShape(34.dp))
-            .background(Color(0xFFFA2800)),
+                ambientColor = Color(0xFFE02000).copy(alpha = 0.30f),
+                spotColor = Color(0xFFE02000).copy(alpha = 0.40f))
+            .clip(RoundedCornerShape(34.dp)),
         contentAlignment = Alignment.Center,
     ) {
         Image(
-            painter = androidx.compose.ui.res.painterResource(R.drawable.ic_launcher_foreground_xmly),
+            painter = androidx.compose.ui.res.painterResource(R.mipmap.ic_launcher),
             contentDescription = "喜马拉雅",
-            modifier = Modifier.size(116.dp),
+            modifier = Modifier.fillMaxSize(),
         )
     }
 }
