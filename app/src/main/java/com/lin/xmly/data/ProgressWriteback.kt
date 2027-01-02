@@ -16,7 +16,7 @@ import kotlinx.coroutines.sync.withLock
 /**
  * 播放进度回写官方云端历史（默认开，用户可在设置里关闭）。
  *
- * 播放中每 30 秒入队一次，暂停/seek/切集时立即入队；队列落盘，
+ * 播放中每 60 秒入队一次，暂停/seek/切集时立即入队；队列落盘，
  * 异步逐条上报，失败退避重试。成功以服务端返回为准，失败保留
  * 队列并把原因写进 ProgressSyncStore 供设置页展示，不假装同步。
  */
@@ -36,7 +36,7 @@ class ProgressWritebackManager(
 
     fun status(): CloudProgressSyncStatus = store.status()
 
-    /** 播放中周期上报入口：30 秒节流，同集位置没变不重复入队。 */
+    /** 播放中周期上报入口：60 秒节流，同集位置没变不重复入队。 */
     fun onProgress(track: Track, albumTitle: String, coverUrl: String?, positionMs: Long) {
         val now = System.currentTimeMillis()
         if (track.id == lastEnqueuedTrackId && now - lastEnqueueAtMs < PROGRESS_INTERVAL_MS) {
@@ -114,7 +114,7 @@ class ProgressWritebackManager(
     }
 
     private companion object {
-        const val PROGRESS_INTERVAL_MS = 30_000L
+        const val PROGRESS_INTERVAL_MS = 60_000L
         private val sharedMutex = Mutex()
         @Volatile private var storeInstance: ProgressSyncStore? = null
 

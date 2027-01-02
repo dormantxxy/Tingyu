@@ -155,7 +155,7 @@ class PlayerController(context: Context, connectService: Boolean = true) {
                             positionMs = c.currentPosition.coerceAtLeast(0)
                             if (c.duration > 0) durationMs = c.duration
                         }
-                        delay(1000)
+                        delay(2000)
                     }
                 }
             }

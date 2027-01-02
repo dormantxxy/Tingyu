@@ -11,6 +11,7 @@ import androidx.media3.common.Player
 import androidx.media3.datasource.DataSourceBitmapLoader
 import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.session.CacheBitmapLoader
 import androidx.media3.session.MediaSession
 import androidx.media3.session.MediaSessionService
@@ -53,7 +54,7 @@ class PlaybackService : MediaSessionService() {
     private var session: MediaSession? = null
     private var exoPlayer: ExoPlayer? = null
     private var audioEffects: AudioEffectController? = null
-    /** 已跳过片尾的集，防止 5 秒轮询重复触发切集。 */
+    /** 已跳过片尾的集，防止周期轮询重复触发切集。 */
     private var outroSkippedTrackId: Long? = null
     private val historyStore by lazy { HistoryStore(this) }
     private val downloadStore by lazy { DownloadStore.get(this) }
@@ -95,7 +96,7 @@ class PlaybackService : MediaSessionService() {
     // 进度保存不能只靠 Activity 的 PlayerController ticker：界面被系统
     // 回收/划掉后后台还在播时没人存断点，覆盖更新杀进程后进度回退到
     // 界面最后一次存的位置（2026-12-26 lin 反馈更新后进度没同步）。
-    // 服务自己每 5 秒存一次，暂停/销毁时同步落盘。
+    // 服务自己每 15 秒存一次，暂停/销毁时同步落盘（降低后台唤醒频率）。
     private val saveProgress = object : Runnable {
         override fun run() {
             // 只在真播放时周期存；暂停态反复 record 会把 updatedAt
@@ -105,7 +106,7 @@ class PlaybackService : MediaSessionService() {
             if (exoPlayer?.isPlaying == true) {
                 persistPosition(durable = false)
                 checkSkipOutro()
-                handler.postDelayed(this, 5_000)
+                handler.postDelayed(this, 15_000)
             }
         }
     }
@@ -134,7 +135,7 @@ class PlaybackService : MediaSessionService() {
 
     private fun startProgressSaver() {
         handler.removeCallbacks(saveProgress)
-        handler.postDelayed(saveProgress, 5_000)
+        handler.postDelayed(saveProgress, 15_000)
     }
 
     private fun stopProgressSaver() {
@@ -242,7 +243,17 @@ class PlaybackService : MediaSessionService() {
             (queueStore.load()?.index ?: 0) > 0
         }
         setMediaNotificationProvider(HyperOsMediaNotificationProvider(this))
+        // 后台省电：收紧缓冲，减少 Wi-Fi/CPU 长时间高占空比唤醒
+        val loadControl = DefaultLoadControl.Builder()
+            .setBufferDurationsMs(
+                DefaultLoadControl.DEFAULT_MIN_BUFFER_MS,
+                15_000,
+                DefaultLoadControl.DEFAULT_BUFFER_FOR_PLAYBACK_MS,
+                DefaultLoadControl.DEFAULT_BUFFER_FOR_PLAYBACK_AFTER_REBUFFER_MS,
+            )
+            .build()
         val exoPlayer = ExoPlayer.Builder(this)
+            .setLoadControl(loadControl)
             .setHandleAudioBecomingNoisy(true)
             .setAudioAttributes(
                 playbackAttributes(SettingsStore(this).duckNotifications),
@@ -293,6 +304,8 @@ class PlaybackService : MediaSessionService() {
                 } else {
                     stopProgressSaver()
                     persistPosition(durable = true)
+                    // 暂停时释放 DSP 效果器，避免音频硬件常驻耗电
+                    audioEffects?.release()
                 }
             }
             override fun onMediaItemTransition(mediaItem: androidx.media3.common.MediaItem?, reason: Int) {
@@ -699,6 +712,7 @@ class PlaybackService : MediaSessionService() {
         serviceScope.cancel()
         handler.removeCallbacks(saveProgress)
         handler.removeCallbacks(sleepPause)
+        audioEffects?.release()
         persistPosition(durable = true)
         session?.run {
             player.release()
