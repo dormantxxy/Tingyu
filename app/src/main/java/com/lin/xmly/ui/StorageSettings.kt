@@ -1,5 +1,7 @@
 package com.lin.xmly.ui
 
+import androidx.compose.foundation.layout.statusBarsPadding
+
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
@@ -31,18 +33,16 @@ private val cacheLimits = audioLimitsMb.map { mb ->
 @Composable
 internal fun StorageSettings(store: DownloadStore, inset: Dp, back: () -> Unit) {
     BackHandler(onBack = back)
-    val transcripts = store.transcripts
     val downloading = store.progress.size
     var confirm by remember { mutableStateOf(false) }
     var usage by remember { mutableStateOf<StorageUsage?>(null) }
     // Rescan only on entry and meaningful changes. File sizes include unfinished transfers.
-    LaunchedEffect(store, store.items, downloading, transcripts.library, transcripts.running,
-        transcripts.modelBusy, transcripts.modelSize) {
+    LaunchedEffect(store, store.items, downloading) {
         usage = store.storageUsage()
     }
-    Column(Modifier.fillMaxSize().statusBarsPadding().padding(horizontal = XmlySpace.Page)) {
+    Column(Modifier.fillMaxSize().padding(horizontal = XmlySpace.Page)) {
         PageHeader("缓存与存储", back)
-        Column(Modifier.weight(1f).padding(bottom = inset).verticalScroll(rememberScrollState())) {
+        Column(Modifier.weight(1f).padding(bottom = inset).verticalScroll(rememberScrollState()).statusBarsPadding()) {
             SettingsGroup("本机占用") {
                 val data = usage
                 if (data == null) {
@@ -51,8 +51,6 @@ internal fun StorageSettings(store: DownloadStore, inset: Dp, back: () -> Unit) 
                 } else {
                     val parts = listOf(
                         Triple("离线音频", data.audio, XmlyColors.Accent),
-                        Triple("识别模型", data.model, Color(0xFF568CE2)),
-                        Triple("文稿与草稿", data.documents, Color(0xFF36AD94)),
                     )
                     Column(Modifier.padding(horizontal = 18.dp, vertical = 14.dp)) {
                         Text(formatBytes(data.total), style = XmlyType.Display, color = XmlyColors.TextPrimary)
@@ -72,7 +70,7 @@ internal fun StorageSettings(store: DownloadStore, inset: Dp, back: () -> Unit) 
                                 Text(formatBytes(bytes), style = XmlyType.Body, color = XmlyColors.TextPrimary)
                             }
                         }
-                        if (downloading > 0 || transcripts.running || transcripts.modelBusy) {
+                        if (downloading > 0) {
                             Text("任务完成后自动更新占用", style = XmlyType.Meta, color = XmlyColors.TextSecondary)
                         }
                     }
@@ -84,12 +82,12 @@ internal fun StorageSettings(store: DownloadStore, inset: Dp, back: () -> Unit) 
                 if (store.limitMb > 0) {
                     val remaining = (store.limitMb * MIB - (usage?.audio ?: store.totalBytes())).coerceAtLeast(0L)
                     Text(if (remaining == 0L) "已达上限，清理音频或提高上限后可继续缓存"
-                        else "还可缓存 ${formatBytes(remaining)}，不含模型和文稿",
+                        else "还可缓存 ${formatBytes(remaining)}",
                         Modifier.padding(horizontal = 16.dp).padding(bottom = 10.dp),
                         style = XmlyType.Meta, color = XmlyColors.TextSecondary)
                 }
                 SettingsDivider()
-                SwitchSetting("听完自动清理", "播放结束或自动跳过片尾后删除本集音频，保留文稿。手动切集不清理。",
+                SwitchSetting("听完自动清理", "播放结束或自动跳过片尾后删除本集音频。手动切集不清理。",
                     store.cleanFinished, store::changeCleanFinished)
                 SettingsDivider()
                 PreferenceRow("清空离线缓存", if (store.activeCount() > 0) "${store.activeCount()} 集" else "暂无缓存",
@@ -105,7 +103,7 @@ internal fun StorageSettings(store: DownloadStore, inset: Dp, back: () -> Unit) 
         confirm = false
         store.clearAll()
     }) {
-        Text(clearCacheMessage(transcripts.options.keepText), Modifier.padding(20.dp),
+        Text(clearCacheMessage(), Modifier.padding(20.dp),
             style = XmlyType.BodyRegular, color = XmlyColors.TextPrimary)
     }
 }

@@ -60,7 +60,6 @@ class DownloadStore(
     private val prefs = context.getSharedPreferences("xmly_downloads", Context.MODE_PRIVATE)
     private val dir = File(context.filesDir, "downloads").apply { mkdirs() }
     private val scope = CoroutineScope(Dispatchers.Main)
-    val transcripts = com.lin.xmly.transcript.TranscriptStore.get(context)
     private val jobs = mutableMapOf<Long, Job>()
     /** 同时下载上限 2：多集连点不能无限并发抢带宽/连接。 */
     private val downloadSemaphore = Semaphore(MAX_CONCURRENT_DOWNLOADS)
@@ -91,23 +90,13 @@ class DownloadStore(
 
     fun playbackChanged(id: Long?) { playingId = id }
 
-    // A completed cache entry may still be feeding local recognition. Never
-    // delete a later replacement or clear the user's model or transcript here.
     fun listenedToEnd(id: Long) {
-        if (!cleanFinished) return
+        if (!cleanFinished || playingId == id) return
         val entry = items.firstOrNull { it.track.id == id } ?: return
-        scope.launch {
-            snapshotFlow {
-                !cleanFinished || !transcripts.running ||
-                    (transcripts.preparingId ?: transcripts.trackId) != id
-            }.first { it }
-            if (!cleanFinished || items.none { it === entry }) return@launch
-            if (playingId == id) return@launch
-            val file = fileFor(id)
-            if (file.exists() && !file.delete()) return@launch
-            items = items.filterNot { it === entry }
-            save()
-        }
+        val file = fileFor(id)
+        if (file.exists() && !file.delete()) return
+        items = items.filterNot { it === entry }
+        save()
     }
 
     var items by mutableStateOf<List<CachedTrack>>(emptyList()); private set
@@ -160,8 +149,7 @@ class DownloadStore(
 
     internal suspend fun storageUsage() = withContext(Dispatchers.IO) {
         val audio = dir.listFiles().orEmpty().sumOf { if (it.isFile) it.length() else 0L }
-        val model = transcripts.currentModelBytes()
-        StorageUsage(audio, model, transcripts.documentBytes())
+        StorageUsage(audio)
     }
 
     fun download(
@@ -263,7 +251,6 @@ class DownloadStore(
     }
 
     fun delete(trackId: Long) {
-        if (!transcripts.options.keepText) transcripts.delete(trackId)
         cancel(trackId)
         fileFor(trackId).delete()
         deletePartFiles(trackId)
@@ -272,7 +259,6 @@ class DownloadStore(
     }
 
     fun clearAll() {
-        if (!transcripts.options.keepText) transcripts.clear()
         // 正在下载的也要取消（旧版只清已缓存，下载完又冒出来）。
         val ids = (items.map { it.track.id } + jobs.keys + progress.keys).distinct()
         ids.forEach { cancel(it); fileFor(it).delete() }

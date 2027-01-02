@@ -22,7 +22,7 @@ android {
         minSdk = 31
         targetSdk = 37
         versionCode = 43
-        versionName = "0.8.5-alt-match2"
+        versionName = "0.8.5-ximalaya"
         ndk { abiFilters += "arm64-v8a" }
         // 轻量化：只保留简体中文资源（其余语言走默认 values），
         // 砍掉 core/media3 带进来的 70+ 语言包。
@@ -94,8 +94,6 @@ android {
 }
 
 dependencies {
-    implementation("net.java.dev.jna:jna:5.18.1@aar")
-    implementation("com.alphacephei:vosk-android:0.3.75@aar")
     // activity-ktx/core-ktx 虽未直接使用，但声明它们把传递依赖钉到
     // 本地种子仓已有的新版本（去掉会回落到未缓存的旧版、离线构建失败）；
     // 包体由 R8 裁剪，不靠删声明。

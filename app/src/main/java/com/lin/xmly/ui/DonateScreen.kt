@@ -68,9 +68,10 @@ fun DonateScreen(
     var saving by remember { mutableStateOf(false) }
 
     Column(
-        modifier = Modifier.fillMaxSize().statusBarsPadding()
+        modifier = Modifier.fillMaxSize()
             .padding(horizontal = XmlySpace.Page)
-            .verticalScroll(rememberScrollState()),
+            .verticalScroll(rememberScrollState())
+            .statusBarsPadding(),
     ) {
         Spacer(Modifier.height(14.dp))
         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -88,7 +89,7 @@ fun DonateScreen(
         }
         Spacer(Modifier.height(16.dp))
         Text(
-            "听屿是个人学习测试项目，觉得好用可以请开发者喝杯奶茶，完全自愿，不影响任何功能。",
+            "这是个人学习测试项目，觉得好用可以请开发者喝杯奶茶，完全自愿，不影响任何功能。",
             style = XmlyType.BodyRegular, color = XmlyColors.TextSecondary,
             lineHeight = 22.sp,
         )
@@ -117,7 +118,7 @@ fun DonateScreen(
             Text("微信扫一扫，赞赏开发者", style = XmlyType.Body,
                 color = Color(0xFF191B1F), textAlign = TextAlign.Center)
             Spacer(Modifier.height(4.dp))
-            Text("做良好市民 · 听屿开发者", style = XmlyType.Meta,
+            Text("做良好市民 · 开发者", style = XmlyType.Meta,
                 color = Color(0xFF7A7E87), textAlign = TextAlign.Center)
         }
         Spacer(Modifier.height(24.dp))
@@ -169,7 +170,7 @@ private fun saveDonateCodeToGallery(context: android.content.Context): Boolean =
             put(MediaStore.Images.Media.DISPLAY_NAME, "tingyu-donate-code.png")
             put(MediaStore.Images.Media.MIME_TYPE, "image/png")
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/听屿")
+                put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/喜马拉雅")
                 put(MediaStore.Images.Media.IS_PENDING, 1)
             }
         }

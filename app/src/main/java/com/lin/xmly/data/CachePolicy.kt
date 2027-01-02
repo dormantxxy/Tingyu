@@ -12,8 +12,8 @@ import kotlinx.coroutines.ensureActive
 internal val audioLimitsMb = listOf(0, 256, 512, 1024, 2048, 5120, 10240)
 internal const val MIB = 1024L * 1024
 
-internal data class StorageUsage(val audio: Long, val model: Long, val documents: Long) {
-    val total get() = audio + model + documents
+internal data class StorageUsage(val audio: Long) {
+    val total get() = audio
 }
 
 internal class CacheFull : IllegalStateException("已达音频缓存上限，请清理缓存或在设置中提高上限")

@@ -98,7 +98,6 @@ fun SettingsScreen(
     onOpenFeedback: (() -> Unit)? = null,
     diagnosticsLogEnabled: Boolean = false,
     onDiagnosticsLogEnabled: ((Boolean) -> Unit)? = null,
-    transcripts: com.lin.xmly.transcript.TranscriptStore? = null,
     downloadStore: com.lin.xmly.data.DownloadStore? = null,
     cloudWritebackEnabled: Boolean = true,
     onCloudWritebackEnabled: ((Boolean) -> Unit)? = null,
@@ -110,17 +109,10 @@ fun SettingsScreen(
     bottomInset: androidx.compose.ui.unit.Dp = 190.dp,
     onBack: () -> Unit,
 ) {
-    val sizes = rememberTranscriptSizes()
-    var showSizes by remember { mutableStateOf(false) }
-    var manage by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf(false) }
     val scroll = rememberScrollState()
     var storage by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf(false) }
     if (storage && downloadStore != null) {
         StorageSettings(downloadStore, bottomInset) { storage = false }
-        return
-    }
-    if (manage && transcripts != null) {
-        TranscriptSettings(transcripts, sizes, bottomInset) { manage = false }
         return
     }
     var clearTarget by remember { mutableStateOf<ClearTarget?>(null) }
@@ -131,9 +123,9 @@ fun SettingsScreen(
             (clearTarget == ClearTarget.History && !canClearHistory)) clearTarget = null
     }
 
-    Column(Modifier.fillMaxSize().statusBarsPadding().padding(horizontal = XmlySpace.Page)) {
+    Column(Modifier.fillMaxSize().padding(horizontal = XmlySpace.Page)) {
         PageHeader("设置", back = onBack)
-        Column(Modifier.weight(1f).verticalScroll(scroll)) {
+        Column(Modifier.weight(1f).verticalScroll(scroll).statusBarsPadding()) {
             SettingsGroup("播放") {
                 ChoiceSetting("播放音质", quality, qualityOptions, onQuality, "下次播放或缓存时生效")
                 SettingsDivider()
@@ -150,11 +142,6 @@ fun SettingsScreen(
             SettingsGroup("外观与阅读") {
                 ChoiceSetting("主题模式", themeMode, themeOptions, onThemeMode)
                 SettingsDivider()
-                PreferenceRow("文稿字号", "跟读 ${sizes.focus}  ·  全屏 ${sizes.book}") { showSizes = true }
-                if (transcripts != null) {
-                    SettingsDivider()
-                    PreferenceRow("AI 文稿", if (transcripts.installed) "模型已就绪" else "模型与识别") { manage = true }
-                }
             }
             SettingsGroup("同步与存储") {
                 SwitchSetting("同步播放进度到官方",
@@ -185,7 +172,7 @@ fun SettingsScreen(
                     PreferenceRow("检查更新", versionName, onCheckUpdate)
                 }
                 SettingsDivider()
-                PreferenceRow("关于听屿", if (onCheckUpdate == null) versionName else null, onOpenAbout)
+                PreferenceRow("关于喜马拉雅", if (onCheckUpdate == null) versionName else null, onOpenAbout)
                 SettingsDivider()
                 PreferenceRow("赞赏支持", onClick = onOpenDonate)
             }
@@ -193,11 +180,6 @@ fun SettingsScreen(
         }
     }
 
-    if (showSizes) {
-        PreferenceDialog("文稿字号", onDismiss = { showSizes = false }, dismissLabel = "完成") {
-            TranscriptSizeRows(sizes)
-        }
-    }
     clearTarget?.let { target ->
         val cache = target == ClearTarget.Cache
         val canClear = if (cache) canClearCache else canClearHistory
@@ -211,7 +193,7 @@ fun SettingsScreen(
                 },
             ) {
                 Text(
-                    if (cache) clearCacheMessage(transcripts?.options?.keepText ?: true)
+                    if (cache) clearCacheMessage()
                     else "将删除本机的 $historyCount 条收听记录和待同步的进度。未在播放时还会清空播放队列。云端历史不受影响。",
                     Modifier.padding(horizontal = 20.dp, vertical = 8.dp),
                     style = XmlyType.BodyRegular, color = XmlyColors.TextSecondary,
@@ -324,7 +306,7 @@ fun FeedbackScreen(
     }
 
     Column(
-        modifier = Modifier.fillMaxSize().statusBarsPadding()
+        modifier = Modifier.fillMaxSize()
             .padding(horizontal = XmlySpace.Page).imePadding()
             .verticalScroll(rememberScrollState()),
     ) {
@@ -719,278 +701,4 @@ private fun SkipStepChip(label: String, onClick: () -> Unit) {
 }
 
 
-internal fun clearCacheMessage(keepText: Boolean) = if (keepText)
-    "将停止所有下载并删除本机缓存的音频。文稿和识别模型会保留。"
-else "将停止所有下载，删除本机缓存的音频和全部文稿，包括在线生成的文稿。已下载的识别模型会保留。"
-
-private enum class ClearTarget { Cache, History }
-
-internal data class SettingOption<T>(val value: T, val label: String, val detail: String? = null)
-
-private val themeOptions = listOf(
-    SettingOption(ThemeMode.SYSTEM, "跟随系统"),
-    SettingOption(ThemeMode.LIGHT, "浅色"),
-    SettingOption(ThemeMode.DARK, "深色"),
-)
-private val qualityOptions = listOf(
-    SettingOption(AudioQuality.HIGH, "高音质", "优先 128k，其次 64k"),
-    SettingOption(AudioQuality.STANDARD, "标准", "优先 64k，兼顾音质与流量"),
-    SettingOption(AudioQuality.DATA_SAVER, "省流量", "优先最低码率，适合弱网"),
-)
-private val effectOptions = listOf(
-    SettingOption(AudioEffectPreset.OFF, "原声", "保留原始声音"),
-    SettingOption(AudioEffectPreset.SLEEP, "助眠", "柔化高频，适合夜间收听"),
-    SettingOption(AudioEffectPreset.VOCAL, "清澈人声", "减弱低频，让人声更清晰"),
-    SettingOption(AudioEffectPreset.SURROUND, "环绕", "拓宽声场，戴耳机更明显"),
-)
-
-@Composable
-internal fun SettingsGroup(title: String, content: @Composable () -> Unit) {
-    Text(title, Modifier.padding(start = 6.dp, top = 20.dp, bottom = 9.dp)
-        .semantics { heading() }, style = XmlyType.BodyRegular.copy(fontSize = 14.sp), fontWeight = FontWeight.SemiBold,
-        color = XmlyColors.TextSecondary)
-    SettingsCard(content)
-}
-
-@Composable
-internal fun PreferenceRow(title: String, value: String? = null, onClick: (() -> Unit)?) {
-    Row(Modifier.fillMaxWidth().heightIn(min = 56.dp)
-        .then(if (onClick == null) Modifier else Modifier.pressClickable(0.99f, onClick))
-        .padding(horizontal = XmlySpace.CardPadding, vertical = 12.dp),
-        verticalAlignment = Alignment.CenterVertically) {
-        Text(title, Modifier.weight(1f), style = XmlyType.BodyRegular, fontWeight = FontWeight.Medium,
-            color = XmlyColors.TextPrimary)
-        if (value != null) {
-            Spacer(Modifier.width(8.dp))
-            Text(value, Modifier.widthIn(max = 144.dp), textAlign = TextAlign.End,
-                style = XmlyType.Meta, color = XmlyColors.TextSecondary)
-        }
-        if (onClick != null) {
-            Spacer(Modifier.width(6.dp))
-            Icon(MiuixIcons.Regular.ChevronForward, null, Modifier.size(16.dp), tint = XmlyColors.TextTertiary)
-        }
-    }
-}
-
-@Composable
-private fun SettingLabel(title: String, detail: String?, modifier: Modifier) {
-    Column(modifier) {
-        Text(title, style = XmlyType.BodyRegular, fontWeight = FontWeight.Medium, color = XmlyColors.TextPrimary)
-        if (detail != null) {
-            Spacer(Modifier.height(3.dp))
-            Text(detail, style = XmlyType.Meta, color = XmlyColors.TextSecondary)
-        }
-    }
-}
-
-@Composable
-internal fun SwitchSetting(title: String, detail: String, checked: Boolean, onChange: ((Boolean) -> Unit)?) {
-    Row(Modifier.fillMaxWidth().toggleable(
-        value = checked, enabled = onChange != null, role = Role.Switch,
-        onValueChange = { onChange?.invoke(it) },
-    ).padding(horizontal = XmlySpace.CardPadding, vertical = 12.dp),
-        verticalAlignment = Alignment.CenterVertically) {
-        SettingLabel(title, detail, Modifier.weight(1f))
-        Spacer(Modifier.width(12.dp))
-        // 整行只有一个开关焦点，点轨道或文字均能切换。
-        SettingsSwitch(enabled = checked, onEnabledChange = null)
-    }
-}
-
-@Composable
-internal fun <T> ChoiceSetting(
-    title: String, current: T, options: List<SettingOption<T>>, onChange: ((T) -> Unit)?, hint: String? = null,
-) {
-    var open by remember { mutableStateOf(false) }
-    PreferenceRow(title, options.first { it.value == current }.label,
-        onClick = if (onChange == null) null else ({ open = true }))
-    if (open && onChange != null) {
-        PreferenceDialog(title, onDismiss = { open = false }) {
-            if (hint != null) {
-                Text(hint, Modifier.padding(horizontal = 20.dp, vertical = 4.dp),
-                    style = XmlyType.Meta, color = XmlyColors.TextSecondary)
-            }
-            Column(Modifier.selectableGroup()) {
-                options.forEach { option ->
-                    val selected = current == option.value
-                    Row(Modifier.fillMaxWidth().heightIn(min = 52.dp)
-                        .selectable(selected, role = Role.RadioButton, onClick = {
-                            open = false
-                            if (!selected) onChange(option.value)
-                        }).padding(horizontal = 20.dp, vertical = 12.dp),
-                        verticalAlignment = Alignment.CenterVertically) {
-                        SettingLabel(option.label, option.detail, Modifier.weight(1f))
-                        Spacer(Modifier.width(10.dp))
-                        Box(Modifier.size(21.dp).border(if (selected) 6.dp else 1.5.dp,
-                            if (selected) XmlyColors.Accent else XmlyColors.TextTertiary, CircleShape))
-                    }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-internal fun PreferenceDialog(
-    title: String,
-    onDismiss: () -> Unit,
-    dismissLabel: String = "取消",
-    onConfirm: (() -> Unit)? = null,
-    confirmLabel: String = "确认清空",
-    content: @Composable () -> Unit,
-) {
-    Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
-        Column(Modifier.widthIn(max = 460.dp).fillMaxWidth().padding(20.dp)
-            .clip(RoundedCornerShape(XmlyRadius.Card)).background(XmlyColors.Card)
-            .verticalScroll(rememberScrollState()).padding(vertical = 16.dp)) {
-            Text(title, Modifier.padding(horizontal = 20.dp, vertical = 6.dp).semantics { heading() },
-                style = XmlyType.Title, color = XmlyColors.TextPrimary)
-            content()
-            Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp).padding(top = 10.dp),
-                horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                Box(Modifier.weight(1f).heightIn(min = 48.dp).clip(CircleShape)
-                    .background(XmlyColors.ChipBg).pressClickable(0.97f, onDismiss),
-                    contentAlignment = Alignment.Center) {
-                    Text(dismissLabel, style = XmlyType.Body, color = XmlyColors.TextPrimary)
-                }
-                if (onConfirm != null) {
-                    Box(Modifier.weight(1f).heightIn(min = 48.dp).clip(CircleShape)
-                        .background(XmlyColors.AccentSoft).pressClickable(0.97f, onConfirm),
-                        contentAlignment = Alignment.Center) {
-                        Text(confirmLabel, style = XmlyType.Body, color = XmlyColors.AccentDeep)
-                    }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun SettingsSection(title: String, subtitle: String) {
-    Row(verticalAlignment = Alignment.Bottom) {
-        Text(title, style = XmlyType.Section, color = XmlyColors.TextPrimary)
-        Spacer(Modifier.width(8.dp))
-        Text(subtitle, style = XmlyType.Caption, color = XmlyColors.TextTertiary)
-    }
-}
-
-@Composable
-private fun SettingsCard(content: @Composable () -> Unit) {
-    Column(
-        Modifier.fillMaxWidth()
-            .clip(RoundedCornerShape(XmlyRadius.Card)).background(XmlyColors.Card)
-            .border(0.5.dp, XmlyColors.CardBorder, RoundedCornerShape(XmlyRadius.Card))
-    ) { content() }
-}
-
-@Composable
-internal fun SettingsDivider() {
-    Box(Modifier.fillMaxWidth().padding(horizontal = 16.dp).height(0.5.dp)
-        .background(XmlyColors.Divider))
-}
-
-/** 开关轨道由所在行响应点击，反馈页也可以单独使用。 */
-@Composable
-private fun SettingsSwitch(
-    enabled: Boolean,
-    onEnabledChange: ((Boolean) -> Unit)?,
-) {
-    val knobOffset by androidx.compose.animation.core.animateDpAsState(
-        targetValue = if (enabled) 22.dp else 0.dp,
-        animationSpec = XmlyMotion.tab(),
-        label = "settingsSwitch",
-    )
-    Box(
-        Modifier.size(width = 52.dp, height = 30.dp)
-            .clip(CircleShape)
-            .background(if (enabled) XmlyColors.Accent else XmlyColors.ChipBg)
-            .then(
-                if (onEnabledChange != null)
-                    Modifier.pressClickable(scale = 0.94f) { onEnabledChange(!enabled) }
-                else Modifier
-            )
-            .padding(3.dp),
-        contentAlignment = Alignment.CenterStart,
-    ) {
-        Box(
-            Modifier.offset { androidx.compose.ui.unit.IntOffset(knobOffset.roundToPx(), 0) }.size(24.dp)
-                .shadow(3.dp, CircleShape, clip = false)
-                .clip(CircleShape).background(Color.White)
-        )
-    }
-}
-
-@Composable
-private fun MyFeedbackRow(item: MyFeedback) {
-    val (label, bg, fg) = when (item.status) {
-        "processing", "in_progress" -> Triple(
-            "处理中",
-            if (XmlyColors.dark) Color(0xFF1D2A3A) else Color(0xFFE3EEFC),
-            if (XmlyColors.dark) Color(0xFF7AB3F5) else Color(0xFF1F6FDE),
-        )
-        "fixed" -> Triple(
-            "已修复",
-            if (XmlyColors.dark) Color(0xFF1C2E22) else Color(0xFFE2F3E7),
-            if (XmlyColors.dark) Color(0xFF6FCF97) else Color(0xFF1E7D46),
-        )
-        "rejected" -> Triple(
-            "已拒绝", XmlyColors.ChipBg, XmlyColors.TextTertiary,
-        )
-        else -> Triple("待处理", XmlyColors.AccentSoft, XmlyColors.AccentDeep)
-    }
-    // 进度段：待处理 1/3、处理中 2/3、已修复 3/3；已拒绝不画进度段
-    val step = when (item.status) {
-        "processing", "in_progress" -> 2
-        "fixed" -> 3
-        "rejected" -> 0
-        else -> 1
-    }
-    val dateText = remember(item.createdAtSec) {
-        if (item.createdAtSec <= 0) "" else java.text.SimpleDateFormat(
-            "MM-dd HH:mm", java.util.Locale.CHINA,
-        ).format(java.util.Date(item.createdAtSec * 1000))
-    }
-    Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp)) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Text(
-                item.summary.ifBlank { "（无摘要）" },
-                style = XmlyType.BodyRegular, fontWeight = FontWeight.Medium,
-                color = XmlyColors.TextPrimary,
-                maxLines = 2, modifier = Modifier.weight(1f),
-            )
-            Spacer(Modifier.width(12.dp))
-            Box(
-                Modifier.clip(CircleShape).background(bg)
-                    .padding(horizontal = 12.dp, vertical = 6.dp)
-            ) {
-                Text(label, style = XmlyType.Caption,
-                    fontWeight = FontWeight.SemiBold, color = fg)
-            }
-        }
-        Spacer(Modifier.height(6.dp))
-        Text("#${item.id} · $dateText 提交",
-            style = XmlyType.Meta, color = XmlyColors.TextTertiary)
-        if (step > 0) {
-            Spacer(Modifier.height(10.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                repeat(3) { i ->
-                    Box(
-                        Modifier.weight(1f).height(4.dp).clip(CircleShape)
-                            .background(if (i < step) fg else XmlyColors.ChipBg)
-                    )
-                }
-            }
-            Spacer(Modifier.height(6.dp))
-            Row {
-                Text("待处理", style = XmlyType.Meta,
-                    color = if (step >= 1) fg else XmlyColors.TextTertiary,
-                    modifier = Modifier.weight(1f))
-                Text("处理中", style = XmlyType.Meta,
-                    color = if (step >= 2) fg else XmlyColors.TextTertiary,
-                    modifier = Modifier.weight(1f))
-                Text("已修复", style = XmlyType.Meta,
-                    color = if (step >= 3) fg else XmlyColors.TextTertiary)
-            }
-        }
-    }
-}
+internal fun clearCacheMessage() = "将停止所有下载并删除本机缓存的音频。"

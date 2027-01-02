@@ -1,5 +1,6 @@
 package com.lin.xmly.ui
 
+
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
@@ -12,8 +13,6 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.pager.PagerState
-import androidx.compose.ui.semantics.selected
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicText
@@ -35,58 +34,10 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.lin.xmly.data.SettingsStore
 import com.lin.xmly.player.PlayerController
 import top.yukonga.miuix.kmp.basic.Icon
 import top.yukonga.miuix.kmp.icon.MiuixIcons
 import top.yukonga.miuix.kmp.icon.extended.*
-
-@Stable
-internal class TranscriptSizes(private val settings: SettingsStore) {
-    var focus by mutableIntStateOf(settings.transcriptSize(false))
-        private set
-    var book by mutableIntStateOf(settings.transcriptSize(true))
-        private set
-
-    fun change(full: Boolean, value: Int) {
-        val sp = value.coerceIn(14, 36)
-        if (full) book = sp else focus = sp
-        settings.saveTranscriptSize(full, sp)
-    }
-}
-
-@Composable
-internal fun rememberTranscriptSizes(): TranscriptSizes {
-    val context = LocalContext.current.applicationContext
-    return remember(context) { TranscriptSizes(SettingsStore(context)) }
-}
-
-@Composable
-internal fun TranscriptSizeRows(sizes: TranscriptSizes) {
-    for (full in listOf(false, true)) {
-        val size = if (full) sizes.book else sizes.focus
-        val label = if (full) "全屏阅读" else "播放器跟读"
-        Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
-            verticalAlignment = Alignment.CenterVertically) {
-            BasicText(label, Modifier.weight(1f), style = XmlyType.BodyRegular.copy(color = XmlyColors.TextPrimary))
-            Row(Modifier.clip(CircleShape).background(XmlyColors.ChipBg),
-                verticalAlignment = Alignment.CenterVertically) {
-                for (delta in listOf(-1, 0, 1)) {
-                    val enabled = delta != 0 && size + delta in 14..36
-                    val action = if (delta == 0) Modifier else Modifier
-                        .semantics { contentDescription = label + if (delta > 0) "增大字号" else "减小字号" }
-                        .clickable(enabled = enabled) { sizes.change(full, size + delta) }
-                    Box(Modifier.size(44.dp).then(action), contentAlignment = Alignment.Center) {
-                        BasicText(when (delta) { -1 -> "−"; 1 -> "+"; else -> "$size" },
-                            style = TextStyle(fontSize = if (delta == 0) 16.sp else 22.sp,
-                                fontWeight = FontWeight.Medium, color = if (delta == 0 || enabled)
-                                    XmlyColors.TextPrimary else XmlyColors.TextTertiary))
-                    }
-                }
-            }
-        }
-    }
-}
 
 @Composable
 private fun SeekButton(forward: Boolean, color: Color, clicked: () -> Unit) {
@@ -163,32 +114,7 @@ private fun Shortcut(label: String, icon: ImageVector? = null, value: String? = 
     }
 }
 
-@Composable
-internal fun PageIndicator(pages: PagerState, onPage: (Int) -> Unit) {
-    val color = XmlyColors.TextPrimary
-    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.Center,
-        verticalAlignment = Alignment.CenterVertically) {
-        repeat(2) { page ->
-            Box(Modifier.size(44.dp, 36.dp).semantics {
-                contentDescription = if (page == 0) "显示封面" else "显示跟读"
-                selected = pages.settledPage == page
-            }.pressClickable { onPage(page) },
-                contentAlignment = if (page == 0) Alignment.CenterEnd else Alignment.CenterStart) {
-                Canvas(Modifier.padding(horizontal = 4.dp).size(17.dp, 5.dp)) {
-                    val progress = (pages.currentPage + pages.currentPageOffsetFraction).coerceIn(0f, 1f)
-                    val active = if (page == 0) 1 - progress else progress
-                    val w = (6 + 11 * active).dp.toPx()
-                    drawRoundRect(color.copy(alpha = 0.3f + active * 0.55f),
-                        Offset(if (page == 0) size.width - w else 0f, 0f),
-                        androidx.compose.ui.geometry.Size(w, size.height),
-                        androidx.compose.ui.geometry.CornerRadius(size.height / 2))
-                }
-            }
-        }
-    }
-}
-
-internal enum class ToolPanel { More, Font }
+internal enum class ToolPanel { More }
 
 @Composable
 internal fun PlayerSheet(panel: ToolPanel, visible: Boolean, onDismiss: () -> Unit, content: @Composable ColumnScope.() -> Unit) {
@@ -198,7 +124,7 @@ internal fun PlayerSheet(panel: ToolPanel, visible: Boolean, onDismiss: () -> Un
             .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null,
                 onClick = onDismiss))
     }
-    Box(Modifier.fillMaxSize().statusBarsPadding().imePadding(), contentAlignment = Alignment.BottomCenter) {
+    Box(Modifier.fillMaxSize().imePadding(), contentAlignment = Alignment.BottomCenter) {
         AnimatedVisibility(visible = visible, enter = slideInVertically(XmlyMotion.fadeInSpec(250)) { it },
             exit = slideOutVertically(XmlyMotion.fadeOutSpec(190)) { it }) {
             Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(topStart = 30.dp, topEnd = 30.dp))
@@ -210,7 +136,7 @@ internal fun PlayerSheet(panel: ToolPanel, visible: Boolean, onDismiss: () -> Un
                     .clip(CircleShape).background(XmlyColors.TextTertiary.copy(alpha = 0.4f)))
                 Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp).height(52.dp),
                     verticalAlignment = Alignment.CenterVertically) {
-                    BasicText(if (panel == ToolPanel.Font) "文稿字号" else "更多操作", Modifier.weight(1f),
+                    BasicText("更多操作", Modifier.weight(1f),
                         style = XmlyType.Title.copy(color = XmlyColors.TextPrimary))
                     BasicText("完成", Modifier.clickable(onClick = onDismiss).padding(vertical = 12.dp),
                         style = XmlyType.BodyRegular.copy(color = XmlyColors.AccentDeep))

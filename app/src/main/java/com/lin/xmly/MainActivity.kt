@@ -33,6 +33,10 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
@@ -225,7 +229,8 @@ class MainActivity : ComponentActivity() {
         // 冷启动恢复态位置对齐历史断点（resumePositionFor 刚接好）。
         player.applyRestoredBreakpoint()
         player.onCachedFileError = { track -> downloadStore.delete(track.id) }
-        player.onReadingSeek = downloadStore.transcripts::prioritize
+        // 真沉浸：内容延伸到状态栏（含滑动时），系统栏透明 + 不 lay out 在安全区域内
+        androidx.core.view.WindowCompat.enableEdgeToEdge(window)
         setContent {
             var themeMode by remember { mutableStateOf(themeStore.mode) }
             val dark = when (themeMode) {
@@ -343,6 +348,8 @@ internal fun AppRoot(
     // 页面转场方向（Motion.kt）：跳转时先定方向再换 route，
     // AnimatedContent 按导航方向选用转场。
     var routeMotion by remember { mutableStateOf(RouteMotion.Fade) }
+    // 播放页下拉跟手收回进度 0f..1f：实时驱动退场位移/缩放/透明
+    var playerDismissProgress by remember { mutableFloatStateOf(0f) }
     fun navigate(to: Route, motion: RouteMotion) {
         routeMotion = motion
         route = to
@@ -363,8 +370,12 @@ internal fun AppRoot(
         }
     }
     // 系统返回与界面返回同动画：播放器收起、专辑页退回来源页
-    BackHandler(enabled = route is Route.Player) {
+    fun collapsePlayer() {
+        playerDismissProgress = 0f
         navigate((route as Route.Player).returnTo, RouteMotion.PlayerCollapse)
+    }
+    BackHandler(enabled = route is Route.Player) {
+        collapsePlayer()
     }
     BackHandler(enabled = route is Route.AlbumDetail) {
         navigate((route as Route.AlbumDetail).returnTo, RouteMotion.Pop)
@@ -1752,6 +1763,16 @@ internal fun AppRoot(
 
     val overlayDensity = androidx.compose.ui.platform.LocalDensity.current
     Box(Modifier.fillMaxSize().background(XmlyColors.Bg)) {
+        val playerDragFraction = if (route is Route.Player) playerDismissProgress else 0f
+        Box(
+            Modifier.fillMaxSize()
+                .graphicsLayer {
+                    translationY = playerDragFraction * with(LocalDensity.current) { 240.dp.toPx() }
+                    scaleX = 1f - 0.04f * playerDragFraction
+                    scaleY = scaleX
+                    alpha = 1f
+                }
+        ) {
         RouteTransition(targetState = route, motion = routeMotion,
             modifier = Modifier.fillMaxSize()) { currentRoute ->
             when (val r = currentRoute) {
@@ -1903,7 +1924,6 @@ internal fun AppRoot(
                         },
                         onDeleteCached = { downloadStore?.delete(it.track.id) },
                         onClearDownloads = { downloadStore?.clearAll() },
-                        keepText = downloadStore?.transcripts?.options?.keepText ?: true,
                         onOpenSettings = { navigate(Route.Settings, RouteMotion.Push) },
                         onOpenSubscriptions = {
                             tab = 1
@@ -1973,9 +1993,9 @@ internal fun AppRoot(
                 )
                 is Route.Player -> PlayerScreen(
                     player,
-                    downloads = downloadStore,
-                    resolveReadingUrl = { track -> api.resolvePlayUrl(track) },
-                    onBack = { navigate(r.returnTo, RouteMotion.PlayerCollapse) },
+                    onBack = { collapsePlayer() },
+                    onDragDismissProgress = { playerDismissProgress = it },
+                    onDragDismiss = { collapsePlayer() },
                     onOpenComments = player.currentTrack?.let { track ->
                         { openComments(track.title, null, track.id, r) }
                     },
@@ -2037,7 +2057,6 @@ internal fun AppRoot(
                 )
                 Route.Settings -> SettingsScreen(
                     downloadStore = downloadStore,
-                    transcripts = downloadStore?.transcripts,
                     themeMode = themeMode,
                     onThemeMode = onThemeMode,
                     quality = audioQuality,
@@ -2188,7 +2207,7 @@ internal fun AppRoot(
                 }
             }
         }
-
+        }
         AnimatedVisibility(
             visible = route !is Route.Player,
             modifier = Modifier.align(Alignment.BottomCenter),

@@ -3,6 +3,7 @@ package com.lin.xmly.ui
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
@@ -23,8 +24,15 @@ import top.yukonga.miuix.kmp.icon.MiuixIcons
 import top.yukonga.miuix.kmp.icon.extended.Back
 
 @Composable
-internal fun PageHeader(title: String, back: (() -> Unit)? = null, trailing: @Composable RowScope.() -> Unit = {}) {
-    Row(Modifier.fillMaxWidth().padding(top = 10.dp, bottom = 6.dp).heightIn(min = 48.dp),
+internal fun PageHeader(
+    title: String,
+    back: (() -> Unit)? = null,
+    topSafe: Boolean = false,
+    trailing: @Composable RowScope.() -> Unit = {},
+) {
+    Row(Modifier.fillMaxWidth()
+        .then(if (topSafe) Modifier.statusBarsPadding() else Modifier)
+        .padding(top = 10.dp, bottom = 6.dp).heightIn(min = 48.dp),
         verticalAlignment = Alignment.CenterVertically) {
         if (back != null) {
             Box(Modifier.size(48.dp).clip(CircleShape).pressClickable(0.92f, back),

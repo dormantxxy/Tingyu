@@ -183,8 +183,9 @@ fun PlaylistDetailScreen(
         renameError = null
     }
     Column(
-        modifier = Modifier.fillMaxSize().statusBarsPadding()
-            .padding(horizontal = XmlySpace.Page),
+        modifier = Modifier.fillMaxSize()
+            .padding(horizontal = XmlySpace.Page)
+            .statusBarsPadding(),
     ) {
         Spacer(Modifier.height(8.dp))
         Row(verticalAlignment = Alignment.CenterVertically) {

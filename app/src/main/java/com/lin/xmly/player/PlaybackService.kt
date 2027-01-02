@@ -25,7 +25,6 @@ import com.lin.xmly.api.Track
 import com.lin.xmly.api.XimalayaApi
 import com.lin.xmly.data.CookieStore
 import com.lin.xmly.data.DownloadStore
-import com.lin.xmly.transcript.TranscriptStore
 import com.lin.xmly.data.HistoryStore
 import com.lin.xmly.data.PlaybackPrefs
 import com.lin.xmly.data.ProgressWritebackManager
@@ -187,7 +186,6 @@ class PlaybackService : MediaSessionService() {
         val item = player.currentMediaItem ?: return
         val trackId = item.mediaId.toLongOrNull() ?: return
         val position = player.currentPosition.coerceAtLeast(0)
-        if (player.isPlaying) TranscriptStore.playbackProgress(trackId, position)
         val metadata = item.mediaMetadata
         val albumTitle = metadata.albumTitle?.toString().orEmpty()
         val cover = metadata.artworkUri?.toString()
@@ -275,7 +273,6 @@ class PlaybackService : MediaSessionService() {
                 val id = newPosition.mediaItem?.mediaId?.toLongOrNull() ?: return
                 // A seek back into the episode invalidates a pending outro skip.
                 if (id == outroSkippedTrackId) outroSkippedTrackId = null
-                TranscriptStore.playbackProgress(id, newPosition.positionMs, seek = true)
             }
             override fun onIsPlayingChanged(isPlaying: Boolean) {
                 if (isPlaying) {

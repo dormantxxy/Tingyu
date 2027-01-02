@@ -1,9 +1,13 @@
 package com.lin.xmly.ui
 
-import androidx.compose.foundation.pager.HorizontalPager
-import androidx.compose.foundation.pager.rememberPagerState
-import androidx.compose.runtime.rememberCoroutineScope
-import kotlinx.coroutines.launch
+import androidx.compose.foundation.layout.statusBarsPadding
+
+import androidx.compose.ui.layout.onSizeChanged
+
+import androidx.compose.ui.unit.IntSize
+
+import androidx.compose.foundation.layout.fillMaxHeight
+
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.foundation.Canvas
 import androidx.compose.ui.geometry.Offset
@@ -22,14 +26,12 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
@@ -53,7 +55,10 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.key
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
@@ -73,12 +78,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.asImageBitmap
-import androidx.compose.ui.unit.IntSize
-import androidx.compose.ui.layout.onSizeChanged
-import androidx.compose.ui.layout.onGloballyPositioned
-import androidx.compose.ui.layout.positionInRoot
 import top.yukonga.miuix.kmp.icon.extended.More
-import top.yukonga.miuix.kmp.icon.extended.MoreCircle
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -251,12 +251,16 @@ fun HomeScreen(
         merged.values.sortedByDescending { it.updatedAtMs }.take(8)
     }
     LazyColumn(
-        modifier = Modifier.fillMaxSize().statusBarsPadding()
-            .padding(horizontal = XmlySpace.Page),
+        modifier = Modifier.fillMaxSize().padding(horizontal = XmlySpace.Page),
+        contentPadding = androidx.compose.foundation.layout.PaddingValues(
+            top = 8.dp + with(androidx.compose.ui.platform.LocalDensity.current) {
+                androidx.compose.foundation.layout.WindowInsets.statusBars.top.roundToPx().toDp()
+            },
+        ),
         verticalArrangement = Arrangement.spacedBy(XmlySpace.Gap),
     ) {
         item {
-            PageHeader("听屿") {
+            PageHeader("喜马拉雅") {
                 Text(greeting, style = XmlyType.BodyRegular, color = XmlyColors.TextSecondary)
             }
             Spacer(Modifier.height(8.dp))
@@ -676,11 +680,10 @@ fun AlbumScreen(
         }
     }
     Column(
-        modifier = Modifier.fillMaxSize().statusBarsPadding()
-            .padding(horizontal = XmlySpace.Page)
+        modifier = Modifier.fillMaxSize().padding(horizontal = XmlySpace.Page)
     ) {
         Spacer(Modifier.height(8.dp))
-        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        Row(Modifier.fillMaxWidth().statusBarsPadding(), verticalAlignment = Alignment.CenterVertically) {
             GlassCircleButton(onClick = onBack) {
                 Icon(MiuixIcons.Regular.Back, "返回", Modifier.size(20.dp), tint = XmlyColors.TextPrimary)
             }
@@ -942,180 +945,168 @@ fun PlayerScreen(
     skipOutroSec: Int = 0,
     onSkipOutroSec: ((Int) -> Unit)? = null,
     skipInitiallyExpanded: Boolean = false,
-    downloads: com.lin.xmly.data.DownloadStore? = null,
-    resolveReadingUrl: (suspend (com.lin.xmly.api.Track) -> String)? = null,
+    // 下拉跟手收回：由外层根据位移实时更新退回动画进度
+    onDragDismissProgress: ((Float) -> Unit)? = null,
+    onDragDismiss: (() -> Unit)? = null,
 ) {
     val track = player.currentTrack
-    val canRead = track != null && downloads != null && resolveReadingUrl != null
-    val modes = rememberPagerState { if (canRead) 2 else 1 }
-    val scope = rememberCoroutineScope()
-    var reading by remember { mutableStateOf(false) }
-    LaunchedEffect(canRead) { if (!canRead) reading = false }
     var panel by remember(track?.albumId) {
         mutableStateOf<ToolPanel?>(if (skipInitiallyExpanded) ToolPanel.More else null)
     }
     var editingSkip by remember(panel, track?.albumId) { mutableStateOf<String?>(null) }
-    val sizes = rememberTranscriptSizes()
     var artwork by remember(player.currentCoverUrl) { mutableStateOf<android.graphics.Bitmap?>(null) }
     var screen by remember { mutableStateOf(IntSize.Zero) }
-    val base = XmlyColors.Bg
-    val backdrop = remember(artwork, screen, base) { PlayerBackdrop(artwork, screen, base) }
-    val coverPage: @Composable () -> Unit = {
-        BoxWithConstraints(Modifier.fillMaxSize()) {
-            val compactCover = maxHeight < 350.dp
-            val reserve = if (compactCover) 170.dp else 204.dp
-            val side = minOf(264.dp, (maxWidth - 64.dp).coerceAtLeast(0.dp),
-                (maxHeight - reserve).coerceAtLeast(84.dp))
-            val titleWidth = (maxWidth - 154.dp).coerceIn(0.dp, 190.dp)
-            Column(
-                modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState())
-                    .heightIn(min = maxHeight).padding(horizontal = 24.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-            ) {
-                Spacer(Modifier.height(8.dp))
-                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                    GlassCircleButton(onClick = onBack) {
-                        val ink = XmlyColors.TextPrimary
-                        Canvas(Modifier.size(22.dp).semantics { contentDescription = "收起" }) {
-                            val mid = Offset(center.x, size.height * 0.66f)
-                            for (x in listOf(0.14f, 0.86f)) {
-                                drawLine(ink, Offset(size.width * x, size.height * 0.34f), mid,
-                                    2.2.dp.toPx(), cap = androidx.compose.ui.graphics.StrokeCap.Round)
-                            }
-                        }
-                    }
-                    Spacer(Modifier.weight(1f))
-                    // 专辑名玻璃药丸（无专辑名不显示空药丸）
-                    if (player.currentAlbumTitle.isNotBlank()) Box(
-                        // 长专辑名封顶宽度省略，不把返回钮/右侧留白挤没
-                        modifier = Modifier.widthIn(max = titleWidth).clip(CircleShape)
-                            .background(XmlyColors.GlassFallback)
-                            .border(0.8.dp, XmlyColors.GlassBorder, CircleShape)
-                            .padding(horizontal = 16.dp, vertical = 8.dp)
-                    ) {
-                        Text(player.currentAlbumTitle, style = XmlyType.Meta,
-                            fontWeight = FontWeight.Medium, color = XmlyColors.TextSecondary,
-                            maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    }
-                    Spacer(Modifier.weight(1f))
-                    GlassCircleButton(onClick = { panel = ToolPanel.More }) {
-                        Icon(MiuixIcons.Regular.More, "更多", Modifier.size(23.dp), tint = XmlyColors.TextPrimary)
-                    }
+    val density = androidx.compose.ui.platform.LocalDensity.current
+    val dismissThresholdPx = with(density) { 140.dp.toPx() }
+    val dragState = rememberUpdatedState(Pair(onDragDismissProgress, onDragDismiss))
+
+    // 下拉跟手收回：在封面/控制区接管向下手势，实时上报位移比例；
+    // 松手过阈值直接回调外层收回，否则回弹到 0。
+    val dragModifier = Modifier.pointerInput(Unit) {
+        awaitEachGesture {
+            val down = awaitFirstDown(requireUnconsumed = false)
+            val pointerId = down.id
+            var totalY = 0f
+            var tracking = false
+            while (true) {
+                val event = awaitPointerEvent(androidx.compose.ui.input.pointer.PointerEventPass.Initial)
+                val change = event.changes.firstOrNull { it.id == pointerId } ?: break
+                if (!change.pressed) break
+                val dy = change.position.y - change.previousPosition.y
+                if (!tracking && dy > 0f) {
+                    val dx = change.position.x - change.previousPosition.x
+                    tracking = kotlin.math.abs(dx) < kotlin.math.abs(dy) * 1.2f
                 }
-                Spacer(Modifier.weight(0.65f))
-                Spacer(Modifier.height(if (compactCover) 10.dp else 20.dp))
-                val coverScale by animateFloatAsState(
-                    targetValue = if (player.playWhenReady) 1f else 0.94f,
-                    animationSpec = XmlyMotion.playerExpand(), label = "playerCoverScale",
-                )
-                Box(
-                    Modifier.size(side).graphicsLayer {
-                        scaleX = coverScale; scaleY = coverScale
-                    },
-                ) {
-                    CoverImage(
-                        player.currentCoverUrl,
-                        Modifier.fillMaxSize().shadow(
-                            32.dp, RoundedCornerShape(XmlyRadius.CoverLarge),
-                            clip = false,
-                            ambientColor = XmlyColors.Accent.copy(alpha = 0.30f),
-                            spotColor = XmlyColors.Accent.copy(alpha = 0.38f),
-                        ),
-                        corner = XmlyRadius.CoverLarge,
-                    )
+                if (tracking) {
+                    totalY = (totalY + dy).coerceAtLeast(0f)
+                    dragState.value.first?.invoke((totalY / dismissThresholdPx).coerceIn(0f, 1f))
                 }
-                Spacer(Modifier.height(if (compactCover) 12.dp else 26.dp))
-                var titleY by remember { mutableStateOf(0.5f) }
-                val titleInk = backdrop.ink(titleY)
-                Text(track?.title ?: "未在播放", style = if (compactCover) XmlyType.Body else XmlyType.Title,
-                    modifier = Modifier.onGloballyPositioned {
-                        titleY = (it.positionInRoot().y + it.size.height / 2f) / screen.height.coerceAtLeast(1)
-                    },
-                    color = titleInk, maxLines = 2, overflow = TextOverflow.Ellipsis,
-                    textAlign = TextAlign.Center)
-                Spacer(Modifier.height(7.dp))
-                Text(player.currentAlbumTitle, style = XmlyType.BodyRegular,
-                    color = titleInk.copy(alpha = 0.85f), maxLines = 1, overflow = TextOverflow.Ellipsis)
-                // 加载/失败状态必须看得见：旧版失败时只有 --:--，不知道发生了什么
-                when {
-                    player.errorMessage != null -> {
-                        Spacer(Modifier.height(12.dp))
-                        Box(
-                            modifier = Modifier.clip(CircleShape)
-                                .background(XmlyColors.AccentSoft)
-                                .pressClickable(scale = 0.96f) { player.retry() }
-                                .padding(horizontal = 18.dp, vertical = 10.dp)
-                        ) {
-                            Text("${player.errorMessage} · 点这里重试",
-                                style = XmlyType.Meta, fontWeight = FontWeight.Medium,
-                                color = XmlyColors.AccentDeep, textAlign = TextAlign.Center)
-                        }
-                        Spacer(Modifier.height(14.dp))
-                    }
-                    player.isLoading -> {
-                        Spacer(Modifier.height(12.dp))
-                        Text("正在加载…", style = XmlyType.Meta, color = XmlyColors.TextSecondary)
-                        Spacer(Modifier.height(14.dp))
-                    }
-                    else -> Spacer(Modifier.height(8.dp))
-                }
-                Spacer(Modifier.weight(0.65f))
+            }
+            if (totalY >= dismissThresholdPx) {
+                dragState.value.second?.invoke()
+            } else {
+                dragState.value.first?.invoke(0f)
             }
         }
     }
-    Box(Modifier.fillMaxSize().onSizeChanged { screen = it }) {
+
+    Box(
+        Modifier.fillMaxSize()
+            .onSizeChanged { screen = it },
+    ) {
         CoverImage(
             player.currentCoverUrl, Modifier.fillMaxSize().blur(80.dp),
             corner = 0.dp, placeholderIconSize = 0.dp, onBitmap = { artwork = it },
         )
         Box(Modifier.fillMaxSize().background(playerGradient(base)))
-        // 仅上半屏参与翻页，拖动进度条时不会触发封面与跟读页切换。
-        BoxWithConstraints(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding().imePadding()) {
+        // 真沉浸：背景/封面延伸到状态栏里面；顶部按钮行用 statusBarsPadding 避让状态栏。
+        BoxWithConstraints(
+            Modifier.fillMaxSize().navigationBarsPadding().imePadding().then(dragModifier)
+        ) {
             val playerMargin = if (maxWidth < 360.dp) 16.dp else 24.dp
-            val minHeight = if (reading) 480.dp else 520.dp
+            val compactCover = maxHeight < 350.dp
+            val reserve = if (compactCover) 170.dp else 204.dp
+            val side = minOf(264.dp, (maxWidth - 64.dp).coerceAtLeast(0.dp),
+                (maxHeight - reserve).coerceAtLeast(84.dp))
+            val titleWidth = (maxWidth - 154.dp).coerceIn(0.dp, 190.dp)
+            val minHeight = 520.dp
             val fit = if (maxHeight < minHeight) Modifier.verticalScroll(rememberScrollState()).height(minHeight)
                 else Modifier.fillMaxHeight()
             Column(Modifier.fillMaxWidth().then(fit)) {
-                HorizontalPager(
-                    state = modes, modifier = Modifier.fillMaxWidth().weight(1f),
-                    userScrollEnabled = canRead && !reading,
-                ) { page ->
-                    Box(Modifier.fillMaxSize().graphicsLayer {
-                        val distance = kotlin.math.abs(modes.currentPage - page + modes.currentPageOffsetFraction)
-                            .coerceIn(0f, 1f)
-                        alpha = 1f - 0.36f * distance
-                        scaleX = 1f - 0.035f * distance
-                        scaleY = scaleX
-                    }) {
-                        if (page == 0) {
-                            coverPage()
-                        } else if (track != null && downloads != null && resolveReadingUrl != null) {
-                            TranscriptReader(
-                                player, track, downloads, resolveReadingUrl, reading,
-                                active = modes.settledPage == 1,
-                                onFull = { reading = true },
-                                back = {
-                                    if (reading) reading = false
-                                    else scope.launch { modes.animateScrollToPage(0) }
-                                },
-                                onAlbum = onOpenAlbum, backdrop = backdrop,
-                                sizes = sizes, onPanel = { panel = it },
-                            )
+                Column(
+                    modifier = Modifier.fillMaxWidth().weight(1f).padding(horizontal = playerMargin),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
+                    // 顶部留 stateBar 安全高度：状态栏内不摆按钮/药丸
+                    Spacer(Modifier.height(8.dp))
+                    Row(Modifier.fillMaxWidth().statusBarsPadding(), verticalAlignment = Alignment.CenterVertically) {
+                        GlassCircleButton(onClick = onBack) {
+                            val ink = XmlyColors.TextPrimary
+                            Canvas(Modifier.size(22.dp).semantics { contentDescription = "收起" }) {
+                                val mid = Offset(center.x, size.height * 0.66f)
+                                for (x in listOf(0.14f, 0.86f)) {
+                                    drawLine(ink, Offset(size.width * x, size.height * 0.34f), mid,
+                                        2.2.dp.toPx(), cap = androidx.compose.ui.graphics.StrokeCap.Round)
+                                }
+                            }
+                        }
+                        Spacer(Modifier.weight(1f))
+                        if (player.currentAlbumTitle.isNotBlank()) Box(
+                            modifier = Modifier.widthIn(max = titleWidth).clip(CircleShape)
+                                .background(XmlyColors.GlassFallback)
+                                .border(0.8.dp, XmlyColors.GlassBorder, CircleShape)
+                                .padding(horizontal = 16.dp, vertical = 8.dp)
+                        ) {
+                            Text(player.currentAlbumTitle, style = XmlyType.Meta,
+                                fontWeight = FontWeight.Medium, color = XmlyColors.TextSecondary,
+                                maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                        Spacer(Modifier.weight(1f))
+                        GlassCircleButton(onClick = { panel = ToolPanel.More }) {
+                            Icon(MiuixIcons.Regular.More, "更多", Modifier.size(23.dp), tint = XmlyColors.TextPrimary)
                         }
                     }
+                    Spacer(Modifier.weight(0.65f))
+                    Spacer(Modifier.height(if (compactCover) 10.dp else 20.dp))
+                    val coverScale by animateFloatAsState(
+                        targetValue = if (player.playWhenReady) 1f else 0.94f,
+                        animationSpec = XmlyMotion.playerExpand(), label = "playerCoverScale",
+                    )
+                    Box(
+                        Modifier.size(side).graphicsLayer {
+                            scaleX = coverScale; scaleY = coverScale
+                        },
+                    ) {
+                        CoverImage(
+                            player.currentCoverUrl,
+                            Modifier.fillMaxSize().shadow(
+                                32.dp, RoundedCornerShape(XmlyRadius.CoverLarge),
+                                clip = false,
+                                ambientColor = XmlyColors.Accent.copy(alpha = 0.30f),
+                                spotColor = XmlyColors.Accent.copy(alpha = 0.38f),
+                            ),
+                            corner = XmlyRadius.CoverLarge,
+                        )
+                    }
+                    Spacer(Modifier.height(if (compactCover) 12.dp else 26.dp))
+                    Text(track?.title ?: "未在播放", style = if (compactCover) XmlyType.Body else XmlyType.Title,
+                        color = XmlyColors.TextPrimary, maxLines = 2, overflow = TextOverflow.Ellipsis,
+                        textAlign = TextAlign.Center)
+                    Spacer(Modifier.height(7.dp))
+                    Text(player.currentAlbumTitle, style = XmlyType.BodyRegular,
+                        color = XmlyColors.TextPrimary.copy(alpha = 0.85f),
+                        maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    when {
+                        player.errorMessage != null -> {
+                            Spacer(Modifier.height(12.dp))
+                            Box(
+                                modifier = Modifier.clip(CircleShape)
+                                    .background(XmlyColors.AccentSoft)
+                                    .pressClickable(scale = 0.96f) { player.retry() }
+                                    .padding(horizontal = 18.dp, vertical = 10.dp)
+                            ) {
+                                Text("${player.errorMessage} · 点这里重试",
+                                    style = XmlyType.Meta, fontWeight = FontWeight.Medium,
+                                    color = XmlyColors.AccentDeep, textAlign = TextAlign.Center)
+                            }
+                            Spacer(Modifier.height(14.dp))
+                        }
+                        player.isLoading -> {
+                            Spacer(Modifier.height(12.dp))
+                            Text("正在加载…", style = XmlyType.Meta, color = XmlyColors.TextSecondary)
+                            Spacer(Modifier.height(14.dp))
+                        }
+                        else -> Spacer(Modifier.height(8.dp))
+                    }
+                    Spacer(Modifier.weight(0.65f))
                 }
-                if (!reading) {
-                    Column(Modifier.fillMaxWidth().padding(horizontal = playerMargin)) {
-                        if (canRead) {
-                            PageIndicator(modes) { page -> scope.launch { modes.animateScrollToPage(page) } }
-                        }
-                        key(track?.id) { PlayerProgressSection(player, backdrop) }
-                        Spacer(Modifier.height(8.dp))
-                        TransportKeys(player)
-                        Spacer(Modifier.height(8.dp))
-                        PlayerShortcuts(player, onOpenAlbum, onOpenComments)
-                        Spacer(Modifier.height(8.dp))
-                    }
+                Column(Modifier.fillMaxWidth().padding(horizontal = playerMargin)) {
+                    key(track?.id) { PlayerProgressSection(player, backdrop) }
+                    Spacer(Modifier.height(8.dp))
+                    TransportKeys(player)
+                    Spacer(Modifier.height(8.dp))
+                    PlayerShortcuts(player, onOpenAlbum, onOpenComments)
+                    Spacer(Modifier.height(8.dp))
                 }
             }
         }
@@ -1123,42 +1114,34 @@ fun PlayerScreen(
         LaunchedEffect(panel) { panel?.let { shown = it } }
         val displayedPanel = panel ?: shown
         PlayerSheet(displayedPanel, visible = panel != null, onDismiss = { panel = null }) {
-            if (displayedPanel == ToolPanel.Font) {
-                TranscriptSizeRows(sizes)
-                downloads?.let { ReadingStyle(it.transcripts.options) }
-            } else {
-                if (onToggleCacheCurrent != null) {
-                    val cacheLabel = when {
-                        currentCached -> "删除本集缓存"
-                        currentDownloadProgress == null -> "缓存本集"
-                        currentDownloadProgress < 0f -> "取消缓存"
-                        else -> "取消缓存  ${(currentDownloadProgress * 100).toInt()}%"
-                    }
-                    SheetAction(MiuixIcons.Regular.Download, cacheLabel) {
-                        panel = null
-                        onToggleCacheCurrent()
-                    }
+            if (onToggleCacheCurrent != null) {
+                val cacheLabel = when {
+                    currentCached -> "删除本集缓存"
+                    currentDownloadProgress == null -> "缓存本集"
+                    currentDownloadProgress < 0f -> "取消缓存"
+                    else -> "取消缓存  ${(currentDownloadProgress * 100).toInt()}%"
                 }
-                if (onAddCurrentToPlaylist != null) {
-                    SheetAction(MiuixIcons.Regular.AddCircle, "加入播放列表") {
-                        panel = null
-                        onAddCurrentToPlaylist()
-                    }
-                }
-                if (onSkipIntroSec != null) SkipSecondsRow(
-                    "跳过片头", "仅对此专辑生效", skipIntroSec, editingSkip == "intro",
-                    { editingSkip = if (editingSkip == "intro") null else "intro" },
-                    { onSkipIntroSec(it); editingSkip = null },
-                )
-                if (onSkipOutroSec != null) SkipSecondsRow(
-                    "跳过片尾", "仅对此专辑生效", skipOutroSec, editingSkip == "outro",
-                    { editingSkip = if (editingSkip == "outro") null else "outro" },
-                    { onSkipOutroSec(it); editingSkip = null },
-                )
-                if (canRead) SheetAction(MiuixIcons.Regular.MoreCircle, "文稿字号") {
-                    panel = ToolPanel.Font
+                SheetAction(MiuixIcons.Regular.Download, cacheLabel) {
+                    panel = null
+                    onToggleCacheCurrent()
                 }
             }
+            if (onAddCurrentToPlaylist != null) {
+                SheetAction(MiuixIcons.Regular.AddCircle, "加入播放列表") {
+                    panel = null
+                    onAddCurrentToPlaylist()
+                }
+            }
+            if (onSkipIntroSec != null) SkipSecondsRow(
+                "跳过片头", "仅对此专辑生效", skipIntroSec, editingSkip == "intro",
+                { editingSkip = if (editingSkip == "intro") null else "intro" },
+                { onSkipIntroSec(it); editingSkip = null },
+            )
+            if (onSkipOutroSec != null) SkipSecondsRow(
+                "跳过片尾", "仅对此专辑生效", skipOutroSec, editingSkip == "outro",
+                { editingSkip = if (editingSkip == "outro") null else "outro" },
+                { onSkipOutroSec(it); editingSkip = null },
+            )
         }
     }
 }
@@ -1220,7 +1203,12 @@ fun SubscriptionScreen(
     bottomInset: androidx.compose.ui.unit.Dp = 190.dp,
 ) {
     LazyColumn(
-        modifier = Modifier.fillMaxSize().statusBarsPadding().padding(horizontal = XmlySpace.Page),
+        modifier = Modifier.fillMaxSize().padding(horizontal = XmlySpace.Page),
+        contentPadding = androidx.compose.foundation.layout.PaddingValues(
+            top = 8.dp + with(androidx.compose.ui.platform.LocalDensity.current) {
+                androidx.compose.foundation.layout.WindowInsets.statusBars.top.roundToPx().toDp()
+            },
+        ),
         verticalArrangement = Arrangement.spacedBy(XmlySpace.Gap),
     ) {
         item {
@@ -1293,7 +1281,6 @@ fun MineScreen(
     onDeleteCached: ((CachedTrack) -> Unit)? = null,
     onClearDownloads: (() -> Unit)? = null,
     onOpenSettings: (() -> Unit)? = null,
-    keepText: Boolean = true,
     onOpenSubscriptions: (() -> Unit)? = null,
     onSearchAnchor: ((Anchor) -> Unit)? = null,
     playlists: List<Playlist> = emptyList(),
@@ -1329,7 +1316,7 @@ fun MineScreen(
     if (confirmClearDownloads && onClearDownloads != null) {
         PreferenceDialog("清空离线缓存？", { confirmClearDownloads = false },
             onConfirm = { confirmClearDownloads = false; onClearDownloads() }) {
-            Text(clearCacheMessage(keepText), Modifier.padding(20.dp), style = XmlyType.BodyRegular, color = XmlyColors.TextSecondary)
+            Text(clearCacheMessage(), Modifier.padding(20.dp), style = XmlyType.BodyRegular, color = XmlyColors.TextSecondary)
         }
     }
     if (confirmClearHistory) {
@@ -1344,14 +1331,16 @@ fun MineScreen(
             deleteItem = null
             onDeleteCached?.invoke(item)
         }, confirmLabel = "删除") {
-            Text("将删除《${item.track.title}》的本机音频" + if (keepText) "，保留文稿。" else "和文稿。", Modifier.padding(20.dp),
+            Text("将删除《${item.track.title}》的本机音频", Modifier.padding(20.dp),
                 style = XmlyType.BodyRegular, color = XmlyColors.TextSecondary)
         }
     }
     Column(
-        modifier = Modifier.fillMaxSize().statusBarsPadding()
-            .padding(horizontal = XmlySpace.Page).imePadding()
-            .verticalScroll(rememberScrollState()),
+        modifier = Modifier.fillMaxSize()
+            .padding(horizontal = XmlySpace.Page)
+            .imePadding()
+            .verticalScroll(rememberScrollState())
+            .statusBarsPadding(),
     ) {
         PageHeader("我的") {
             if (onOpenSettings != null) GlassPill("设置", onOpenSettings)
@@ -1658,14 +1647,14 @@ fun MineScreen(
                         Text("听过的节目会显示在这里", style = XmlyType.BodyRegular, color = XmlyColors.TextSecondary)
                     }
                 }
-                // 本机历史（听屿里播过的 + 断点）
+                // 本机历史（本机播过的 + 断点）
                 if (history.isNotEmpty()) {
                     Spacer(Modifier.height(18.dp))
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Column(Modifier.weight(1f)) {
                             Text("本机记录", style = XmlyType.Section, color = XmlyColors.TextPrimary)
                             Spacer(Modifier.height(3.dp))
-                            Text("听屿里播放过的节目与断点",
+                            Text("本机播放过的节目与断点",
                                 style = XmlyType.Caption, color = XmlyColors.TextTertiary)
                         }
                         if (history.size > 20) {
@@ -2125,11 +2114,11 @@ fun CommentsScreen(
     bottomInset: androidx.compose.ui.unit.Dp = 190.dp,
 ) {
     Column(
-        Modifier.fillMaxSize().statusBarsPadding()
+        Modifier.fillMaxSize()
             .padding(horizontal = XmlySpace.Page)
     ) {
         Spacer(Modifier.height(8.dp))
-        Row(verticalAlignment = Alignment.CenterVertically) {
+        Row(Modifier.fillMaxWidth().statusBarsPadding(), verticalAlignment = Alignment.CenterVertically) {
             GlassCircleButton(onClick = onBack) {
                 Icon(MiuixIcons.Regular.Back, contentDescription = "返回",
                     tint = XmlyColors.TextPrimary, modifier = Modifier.size(20.dp))

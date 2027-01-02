@@ -75,9 +75,10 @@ fun AboutScreen(
     var showIntro by remember { mutableStateOf(false) }
 
     Column(
-        modifier = Modifier.fillMaxSize().statusBarsPadding()
+        modifier = Modifier.fillMaxSize()
             .padding(horizontal = XmlySpace.Page)
-            .verticalScroll(rememberScrollState()),
+            .verticalScroll(rememberScrollState())
+            .statusBarsPadding(),
     ) {
         Spacer(Modifier.height(14.dp))
         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -94,15 +95,14 @@ fun AboutScreen(
         Spacer(Modifier.height(18.dp))
         Text("关于", style = XmlyType.Display, color = XmlyColors.TextPrimary)
 
-        // 大图标 + 版本（bdFun 式居中展示，图标为听屿播放音柱矢量重绘，
-        // 不依赖位图放大，任意尺寸不糊；只留图标本体，无轨道环）
+        // 大图标 + 版本（官方喜马拉雅标识）
         Spacer(Modifier.height(36.dp))
         Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
             AboutAppIcon()
         }
         Spacer(Modifier.height(18.dp))
         Text(
-            "听屿",
+            "喜马拉雅",
             style = XmlyType.Title, color = XmlyColors.TextPrimary,
             modifier = Modifier.align(Alignment.CenterHorizontally),
         )
@@ -114,7 +114,7 @@ fun AboutScreen(
         )
         Spacer(Modifier.height(8.dp))
         Text(
-            "一个简洁的音频播放器",
+            "简洁的喜马拉雅音频播放器",
             style = XmlyType.Meta, color = XmlyColors.TextTertiary,
             modifier = Modifier.align(Alignment.CenterHorizontally),
         )
@@ -156,13 +156,13 @@ fun AboutScreen(
         AboutCard {
             AboutLinkRow(
                 "软件介绍",
-                if (showIntro) "收起" else "听屿是什么",
+                if (showIntro) "收起" else "喜马拉雅是什么",
                 expanded = showIntro,
             ) { showIntro = !showIntro }
             if (showIntro) {
                 AboutDivider()
                 Text(
-                    "听屿是第三方喜马拉雅客户端，HyperOS 风格 + Miuix 玻璃模糊，" +
+                    "这是第三方喜马拉雅客户端，HyperOS 风格 + Miuix 玻璃模糊，" +
                         "主打轻量简洁：真推荐流与分类、搜索、订阅、云端历史与断点、" +
                         "离线缓存、评论、播放列表、后台播放与小米超级岛。" +
                         "登录后只播放账号本身有权听的内容。",
@@ -220,41 +220,23 @@ fun AboutScreen(
     }
 }
 
-/** 听屿大图标：红橙渐变圆角底 + 白色播放三角与音柱，只留图标本体。 */
+/** 喜马拉雅大图标：官方红底白字 xmly logo。 */
 @Composable
 private fun AboutAppIcon() {
     Box(
         Modifier.size(132.dp)
             .shadow(24.dp, RoundedCornerShape(34.dp), clip = false,
-                ambientColor = XmlyColors.Accent.copy(alpha = 0.30f),
-                spotColor = XmlyColors.Accent.copy(alpha = 0.40f))
+                ambientColor = Color(0xFFFA2800).copy(alpha = 0.30f),
+                spotColor = Color(0xFFFA2800).copy(alpha = 0.40f))
             .clip(RoundedCornerShape(34.dp))
-            .background(Brush.linearGradient(
-                listOf(Color(0xFFFF8A5C), Color(0xFFF45A2A), Color(0xFFE04A1E))))
-            .border(0.5.dp, Color.White.copy(alpha = 0.35f), RoundedCornerShape(34.dp)),
+            .background(Color(0xFFFA2800)),
         contentAlignment = Alignment.Center,
     ) {
-        Canvas(Modifier.size(132.dp)) {
-            val w = size.width; val h = size.height
-            // 播放三角（圆角感靠短边收分）
-            val tri = Path().apply {
-                moveTo(w * 0.30f, h * 0.32f)
-                lineTo(w * 0.30f, h * 0.68f)
-                lineTo(w * 0.58f, h * 0.50f)
-                close()
-            }
-            drawPath(tri, Color.White)
-            // 音柱三根，高度错落
-            val bars = listOf(0.66f to 0.38f, 0.75f to 0.30f, 0.84f to 0.42f)
-            bars.forEach { (x, top) ->
-                drawRoundRect(
-                    color = Color.White.copy(alpha = 0.92f),
-                    topLeft = Offset(w * x, h * top),
-                    size = Size(w * 0.055f, h * (1f - top * 2f)),
-                    cornerRadius = CornerRadius(w * 0.03f, w * 0.03f),
-                )
-            }
-        }
+        Image(
+            painter = androidx.compose.ui.res.painterResource(R.drawable.ic_launcher_foreground_xmly),
+            contentDescription = "喜马拉雅",
+            modifier = Modifier.size(116.dp),
+        )
     }
 }
 

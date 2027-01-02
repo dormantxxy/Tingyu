@@ -64,9 +64,6 @@ class PlayerController(context: Context, connectService: Boolean = true) {
     var queueHasMore by mutableStateOf(false); private set
     val hasPrev: Boolean get() = queueIndex > 0
     val hasNext: Boolean get() = queueIndex >= 0 && queueIndex + 1 < queueSize
-    val nextForReading: Track? get() = if (hasNext && queue.getOrNull(queueIndex)?.id == currentTrack?.id)
-        queue.getOrNull(queueIndex + 1) else null
-    var onReadingSeek: ((Long, Long) -> Unit)? = null
     private var pendingSkip: Int = 0
     /**
      * 待执行切集携带的自动跳集额度：自动连播在队列末尾撞上付费集、
@@ -998,13 +995,6 @@ class PlayerController(context: Context, connectService: Boolean = true) {
         }
     }
 
-    // Only the visible transcript reads the high-frequency playback clock.
-    fun transcriptPosition(): Long {
-        val current = controller ?: return positionMs
-        return if (current.isPlaying && current.currentMediaItem?.mediaId == currentTrack?.id?.toString())
-            current.currentPosition.coerceAtLeast(0L) else positionMs
-    }
-
     fun seekTo(ms: Long) {
         // 手动 seek 取代之前排队的切集意图，避免补队列后突然跳走。
         clearPendingSkip()
@@ -1014,7 +1004,6 @@ class PlayerController(context: Context, connectService: Boolean = true) {
             else -> Long.MAX_VALUE
         }
         val target = ms.coerceIn(0, upper)
-        currentTrack?.let { onReadingSeek?.invoke(it.id, target) }
         positionMs = target
         if (isResolving || controller == null ||
             controller?.currentMediaItem?.mediaId?.toLongOrNull() != currentTrack?.id
