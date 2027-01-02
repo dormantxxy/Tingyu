@@ -68,7 +68,7 @@ fun DonateScreen(
     var saving by remember { mutableStateOf(false) }
 
     Column(
-        modifier = Modifier.fillMaxSize()
+        modifier = Modifier.fillMaxSize().statusBarsPadding()
             .padding(horizontal = XmlySpace.Page)
             .verticalScroll(rememberScrollState())
             .statusBarsPadding(),

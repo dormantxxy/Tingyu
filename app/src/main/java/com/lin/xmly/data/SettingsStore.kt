@@ -24,7 +24,6 @@ data class AlbumSkip(val introSec: Int = 0, val outroSec: Int = 0)
 class SettingsStore(context: Context) {
     private val prefs = context.getSharedPreferences("xmly_settings", Context.MODE_PRIVATE)
 
-
     var duckNotifications: Boolean
         get() = prefs.getBoolean("duck_notifications", false)
         set(value) { prefs.edit().putBoolean("duck_notifications", value).apply() }

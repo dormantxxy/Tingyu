@@ -34,7 +34,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.draw.clip
@@ -229,7 +228,7 @@ class MainActivity : ComponentActivity() {
         // 冷启动恢复态位置对齐历史断点（resumePositionFor 刚接好）。
         player.applyRestoredBreakpoint()
         player.onCachedFileError = { track -> downloadStore.delete(track.id) }
-        // 真沉浸：内容延伸到状态栏（含滑动时），系统栏透明 + 不 lay out 在安全区域内
+        // 真沉浸：内容延伸到状态栏（含滑动时），系统栏透明
         androidx.core.view.WindowCompat.enableEdgeToEdge(window)
         setContent {
             var themeMode by remember { mutableStateOf(themeStore.mode) }
@@ -348,7 +347,7 @@ internal fun AppRoot(
     // 页面转场方向（Motion.kt）：跳转时先定方向再换 route，
     // AnimatedContent 按导航方向选用转场。
     var routeMotion by remember { mutableStateOf(RouteMotion.Fade) }
-    // 播放页下拉跟手收回进度 0f..1f：实时驱动退场位移/缩放/透明
+    // 播放页下拉跟手收回进度 0f..1f
     var playerDismissProgress by remember { mutableFloatStateOf(0f) }
     fun navigate(to: Route, motion: RouteMotion) {
         routeMotion = motion
@@ -1764,13 +1763,13 @@ internal fun AppRoot(
     val overlayDensity = androidx.compose.ui.platform.LocalDensity.current
     Box(Modifier.fillMaxSize().background(XmlyColors.Bg)) {
         val playerDragFraction = if (route is Route.Player) playerDismissProgress else 0f
+        val playerDismissPx = with(LocalDensity.current) { 240.dp.toPx() }
         Box(
             Modifier.fillMaxSize()
                 .graphicsLayer {
-                    translationY = playerDragFraction * with(LocalDensity.current) { 240.dp.toPx() }
+                    translationY = playerDragFraction * playerDismissPx
                     scaleX = 1f - 0.04f * playerDragFraction
                     scaleY = scaleX
-                    alpha = 1f
                 }
         ) {
         RouteTransition(targetState = route, motion = routeMotion,

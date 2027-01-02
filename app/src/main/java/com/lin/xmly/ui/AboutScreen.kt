@@ -75,10 +75,9 @@ fun AboutScreen(
     var showIntro by remember { mutableStateOf(false) }
 
     Column(
-        modifier = Modifier.fillMaxSize()
+        modifier = Modifier.fillMaxSize().statusBarsPadding()
             .padding(horizontal = XmlySpace.Page)
-            .verticalScroll(rememberScrollState())
-            .statusBarsPadding(),
+            .verticalScroll(rememberScrollState()),
     ) {
         Spacer(Modifier.height(14.dp))
         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -95,7 +94,8 @@ fun AboutScreen(
         Spacer(Modifier.height(18.dp))
         Text("关于", style = XmlyType.Display, color = XmlyColors.TextPrimary)
 
-        // 大图标 + 版本（官方喜马拉雅标识）
+        // 大图标 + 版本（bdFun 式居中展示，图标为听屿播放音柱矢量重绘，
+        // 不依赖位图放大，任意尺寸不糊；只留图标本体，无轨道环）
         Spacer(Modifier.height(36.dp))
         Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
             AboutAppIcon()

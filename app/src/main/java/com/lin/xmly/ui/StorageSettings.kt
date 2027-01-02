@@ -1,7 +1,5 @@
 package com.lin.xmly.ui
 
-import androidx.compose.foundation.layout.statusBarsPadding
-
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*

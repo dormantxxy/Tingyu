@@ -1,12 +1,8 @@
 package com.lin.xmly.ui
-
-import androidx.compose.foundation.layout.statusBarsPadding
-
+import androidx.compose.ui.layout.positionInRoot
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
-
 import androidx.compose.ui.unit.IntSize
-
-import androidx.compose.foundation.layout.fillMaxHeight
 
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.foundation.Canvas
@@ -26,12 +22,17 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.statusBars
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
@@ -58,6 +59,7 @@ import androidx.compose.runtime.key
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.foundation.verticalScroll
@@ -67,6 +69,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -251,11 +254,10 @@ fun HomeScreen(
         merged.values.sortedByDescending { it.updatedAtMs }.take(8)
     }
     LazyColumn(
-        modifier = Modifier.fillMaxSize().padding(horizontal = XmlySpace.Page),
+        modifier = Modifier.fillMaxSize()
+            .padding(horizontal = XmlySpace.Page),
         contentPadding = androidx.compose.foundation.layout.PaddingValues(
-            top = 8.dp + with(androidx.compose.ui.platform.LocalDensity.current) {
-                androidx.compose.foundation.layout.WindowInsets.statusBars.top.roundToPx().toDp()
-            },
+            top = 8.dp + with(LocalDensity.current) { WindowInsets.statusBars.getTop(this).toDp() },
         ),
         verticalArrangement = Arrangement.spacedBy(XmlySpace.Gap),
     ) {
@@ -680,7 +682,8 @@ fun AlbumScreen(
         }
     }
     Column(
-        modifier = Modifier.fillMaxSize().padding(horizontal = XmlySpace.Page)
+        modifier = Modifier.fillMaxSize()
+            .padding(horizontal = XmlySpace.Page)
     ) {
         Spacer(Modifier.height(8.dp))
         Row(Modifier.fillMaxWidth().statusBarsPadding(), verticalAlignment = Alignment.CenterVertically) {
@@ -945,7 +948,6 @@ fun PlayerScreen(
     skipOutroSec: Int = 0,
     onSkipOutroSec: ((Int) -> Unit)? = null,
     skipInitiallyExpanded: Boolean = false,
-    // 下拉跟手收回：由外层根据位移实时更新退回动画进度
     onDragDismissProgress: ((Float) -> Unit)? = null,
     onDragDismiss: (() -> Unit)? = null,
 ) {
@@ -956,6 +958,8 @@ fun PlayerScreen(
     var editingSkip by remember(panel, track?.albumId) { mutableStateOf<String?>(null) }
     var artwork by remember(player.currentCoverUrl) { mutableStateOf<android.graphics.Bitmap?>(null) }
     var screen by remember { mutableStateOf(IntSize.Zero) }
+    val base = XmlyColors.Bg
+    val backdrop = remember(artwork, screen, base) { PlayerBackdrop(artwork, screen, base) }
     val density = androidx.compose.ui.platform.LocalDensity.current
     val dismissThresholdPx = with(density) { 140.dp.toPx() }
     val dragState = rememberUpdatedState(Pair(onDragDismissProgress, onDragDismiss))
@@ -969,7 +973,7 @@ fun PlayerScreen(
             var totalY = 0f
             var tracking = false
             while (true) {
-                val event = awaitPointerEvent(androidx.compose.ui.input.pointer.PointerEventPass.Initial)
+                val event = awaitPointerEvent(PointerEventPass.Initial)
                 val change = event.changes.firstOrNull { it.id == pointerId } ?: break
                 if (!change.pressed) break
                 val dy = change.position.y - change.previousPosition.y
@@ -990,16 +994,13 @@ fun PlayerScreen(
         }
     }
 
-    Box(
-        Modifier.fillMaxSize()
-            .onSizeChanged { screen = it },
-    ) {
+    Box(Modifier.fillMaxSize().onSizeChanged { screen = it }) {
         CoverImage(
             player.currentCoverUrl, Modifier.fillMaxSize().blur(80.dp),
             corner = 0.dp, placeholderIconSize = 0.dp, onBitmap = { artwork = it },
         )
         Box(Modifier.fillMaxSize().background(playerGradient(base)))
-        // 真沉浸：背景/封面延伸到状态栏里面；顶部按钮行用 statusBarsPadding 避让状态栏。
+        // 真沉浸：背景/模糊封面延伸到状态栏里面；顶部按钮行用 statusBarsPadding 避让状态栏。
         BoxWithConstraints(
             Modifier.fillMaxSize().navigationBarsPadding().imePadding().then(dragModifier)
         ) {
@@ -1017,7 +1018,6 @@ fun PlayerScreen(
                     modifier = Modifier.fillMaxWidth().weight(1f).padding(horizontal = playerMargin),
                     horizontalAlignment = Alignment.CenterHorizontally,
                 ) {
-                    // 顶部留 stateBar 安全高度：状态栏内不摆按钮/药丸
                     Spacer(Modifier.height(8.dp))
                     Row(Modifier.fillMaxWidth().statusBarsPadding(), verticalAlignment = Alignment.CenterVertically) {
                         GlassCircleButton(onClick = onBack) {
@@ -1205,9 +1205,7 @@ fun SubscriptionScreen(
     LazyColumn(
         modifier = Modifier.fillMaxSize().padding(horizontal = XmlySpace.Page),
         contentPadding = androidx.compose.foundation.layout.PaddingValues(
-            top = 8.dp + with(androidx.compose.ui.platform.LocalDensity.current) {
-                androidx.compose.foundation.layout.WindowInsets.statusBars.top.roundToPx().toDp()
-            },
+            top = 8.dp + with(LocalDensity.current) { WindowInsets.statusBars.getTop(this).toDp() },
         ),
         verticalArrangement = Arrangement.spacedBy(XmlySpace.Gap),
     ) {
@@ -1337,8 +1335,7 @@ fun MineScreen(
     }
     Column(
         modifier = Modifier.fillMaxSize()
-            .padding(horizontal = XmlySpace.Page)
-            .imePadding()
+            .padding(horizontal = XmlySpace.Page).imePadding()
             .verticalScroll(rememberScrollState())
             .statusBarsPadding(),
     ) {
