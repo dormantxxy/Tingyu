@@ -29,8 +29,9 @@ class AltSourceResolver(private val context: Context) {
 
     suspend fun resolve(albumTitle: String?, order: Int, episodeTitle: String? = null): String? {
         if (albumTitle.isNullOrBlank()) return null
-        // 上次成功的源排第一：番茄成功就优先番茄，懒人成功就优先懒人。
-        val sources = listOf(settings.preferredAltSource, "fanqie_pro", "l").distinct()
+        // 按书记忆：换书先从番茄开始，同书内优先上次成功的源。
+        val bookKey = normalize(mainTitle(albumTitle))
+        val sources = listOf(settings.altSourceFor(bookKey), "fanqie_pro", "l").distinct()
         for (sourceId in sources) {
             // 每个源失败重试一次
             repeat(2) { attempt ->
@@ -42,7 +43,7 @@ class AltSourceResolver(private val context: Context) {
                     }
                     .getOrNull()
                 if (!url.isNullOrBlank()) {
-                    settings.preferredAltSource = sourceId
+                    settings.rememberAltSource(bookKey, sourceId)
                     return url
                 }
             }
