@@ -246,10 +246,10 @@ class PlaybackService : MediaSessionService() {
         // 后台省电：收紧缓冲，减少 Wi-Fi/CPU 长时间高占空比唤醒
         val loadControl = DefaultLoadControl.Builder()
             .setBufferDurationsMs(
-                DefaultLoadControl.DEFAULT_MIN_BUFFER_MS,
-                15_000,
-                DefaultLoadControl.DEFAULT_BUFFER_FOR_PLAYBACK_MS,
-                DefaultLoadControl.DEFAULT_BUFFER_FOR_PLAYBACK_AFTER_REBUFFER_MS,
+                5_000,   // minBufferMs
+                15_000,  // maxBufferMs
+                1_500,   // bufferForPlaybackMs
+                3_000,   // bufferForPlaybackAfterRebufferMs
             )
             .build()
         val exoPlayer = ExoPlayer.Builder(this)
